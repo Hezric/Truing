@@ -6,13 +6,30 @@
   <p><a href="README.md">English</a> · <a href="README.zh-CN.md">简体中文</a></p>
 </div>
 
-Truing is a semantic lint infrastructure powered by decision models, delivered as a single Rust CLI. It catches semantic and architectural rules that regex and AST linters (`ruff`, `eslint`, `clippy`) cannot see, while staying quiet, deterministic, and easy to wire into CI.
+## The Problem
 
-## Why Truing
+Teams have two ways to check a repository today, and neither covers semantic rules well:
 
-- **Decision models, not chatty review bots.** Atomic single-predicate rules, flipped-option order checks, and confidence thresholds produce clean `pass`, `violation`, or review-needed verdicts instead of essays. The benchmark targets local decision models such as [baselabs/elephant-1](https://huggingface.co/baselabs/elephant-1) (`/v1/systemone`), with the planned runner designed to fit OpenAI-compatible endpoints, Ollama, `llama-server`, and GitHub Models.
-- **Content-addressed incremental caching.** Edit a document or add a paragraph at the top, and unchanged slices reuse existing decisions without re-reading them. The cache is checked before fetching assets or starting a model, so a fully cached run finishes with zero model startup.
-- **Built for existing schedulers.** Truing leaves syntax and style linting to your language tools. The repository ships native entry points for [`.pre-commit-hooks.yaml`](.pre-commit-hooks.yaml) (`prek` / `pre-commit`), [`lefthook.yml`](lefthook.yml), and the GitHub Actions composite [`action.yml`](action.yml), speaking structured JSON so checks stay reproducible.
+- **Regex and AST linters** (`ruff`, `eslint`, `clippy`) are fast, offline, and deterministic — ideal for CI, but blind to meaning. They cannot tell whether a paragraph breaks a stated rule or contradicts a contract.
+- **Chatty AI PR bots** can read meaning, but they re-read unchanged text, write essays nobody asked for, drift across runs, and cannot gate CI with a reliable exit code.
+
+Truing is a single-binary Rust CLI that fills the gap between them: **semantic linting powered by decision models**, designed to behave as quietly, incrementally, and deterministically as a traditional linter.
+
+## Comparison
+
+| Capability | Truing (decision-model lint) | Regex / AST linters (`ruff`, `eslint`) | Chatty AI PR bots |
+| --- | :---: | :---: | :---: |
+| Understands semantic & architectural rules | ✓ | ✗ | ✓ |
+| Atomic single-predicate verdicts (no essays) | ✓ | ✓ | ✗ |
+| Content-addressed slice cache (zero calls when unchanged) | ✓ | ✗ | ✗ |
+| Runs locally / offline on CPU | ✓ | ✓ | ✗ |
+| Deterministic exit codes for CI & git hooks | ✓ | ✓ | ✗ |
+
+## How It Works
+
+- **Decision models, not chatty review bots.** Atomic single-predicate rules, flipped-option order checks, and confidence thresholds return clean `pass`, `violation`, or review-needed verdicts instead of paragraphs. The benchmark targets local decision models such as [baselabs/elephant-1](https://huggingface.co/baselabs/elephant-1) (`/v1/systemone`), with the planned runner designed to fit OpenAI-compatible endpoints, Ollama, `llama-server`, and GitHub Models.
+- **Content-addressed incremental caching.** Edit a document or insert a paragraph at the top, and unchanged slices keep their verdicts without being re-read. The cache is checked before fetching assets or starting a model, so a fully cached run finishes with zero model startup.
+- **Built for existing schedulers.** Truing leaves syntax and style linting to your language tools. The repository ships root entry points for [`.pre-commit-hooks.yaml`](.pre-commit-hooks.yaml) (`prek` / `pre-commit`), [`lefthook.yml`](lefthook.yml), and the GitHub Actions composite [`action.yml`](action.yml), emitting structured JSON so checks stay reproducible.
 
 ## Preview status (`0.1.0`)
 
