@@ -10,8 +10,12 @@ on:
 permissions:
   contents: write
 jobs:
-  release:
+  validate:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      commit: ${{ steps.source.outputs.commit }}
     env:
       RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
       # JSON object mapping each version file to its field path; replace for this project.
@@ -22,6 +26,7 @@ jobs:
           fetch-depth: 0
           ref: refs/tags/${{ inputs.tag || github.ref_name }}
       - name: Validate release source
+        id: source
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -54,18 +59,48 @@ jobs:
               if value != version:
                   raise ValueError(f'{filename}: version {value!r} does not match {version!r}')
           PY
+          echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+  windows:
+    needs: validate
+    runs-on: windows-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.validate.outputs.commit }}
+      - run: cargo build --release --locked
+      - run: Compress-Archive -LiteralPath target/release/truing.exe -DestinationPath truing-windows-x86_64.zip
+      - uses: actions/upload-artifact@v7
+        with:
+          name: truing-windows-x86_64
+          path: truing-windows-x86_64.zip
+          if-no-files-found: error
+  release:
+    needs: [validate, windows]
+    runs-on: ubuntu-latest
+    env:
+      RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.validate.outputs.commit }}
       - name: Test
         run: cargo test --locked
       - name: Package
         run: cargo build --release --locked && mkdir dist && cp target/release/truing dist/truing-linux-x86_64
       - name: Check extracted documentation
         run: python3 tools/product_policy.py --package "."
+      - uses: actions/download-artifact@v8
+        with:
+          name: truing-windows-x86_64
+          path: dist
       - name: Create release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           cd dist
-          sha256sum * > SHA256SUMS
+          sha256sum truing-linux-x86_64 truing-windows-x86_64.zip > SHA256SUMS
           cd ..
           python3 tools/product_policy.py --release "${RELEASE_TAG#v}" > release-notes.md
           gh release create "$RELEASE_TAG" dist/* --verify-tag --title "Truing ${RELEASE_TAG#v}" --notes-file release-notes.md
