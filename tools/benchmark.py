@@ -54,7 +54,7 @@ def start_server():
     base = "http://localhost:" + port
     started = time.monotonic()
     server = subprocess.Popen([exe, "-m", model, "-ngl", "0", "-t", "4", "-tb", "4",
-                               "-c", "4096", "-np", "1", "--port", port],
+                               "-c", "4096", "-b", "4096", "-ub", "4096", "-np", "1", "--port", port],
                               env=dict(os.environ, LD_LIBRARY_PATH=str(exe.parent)))
     while server.poll() is None and time.monotonic() - started < 240:
         try:

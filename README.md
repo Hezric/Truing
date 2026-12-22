@@ -27,16 +27,9 @@ Truing is a single-binary Rust CLI that fills the gap between them: **semantic l
 
 ## How It Works
 
-- **Decision models, not chatty review bots.** Atomic single-predicate rules, flipped-option order checks, and confidence thresholds return clean `pass`, `violation`, or review-needed verdicts instead of paragraphs. The benchmark targets local decision models such as [baselabs/elephant-1](https://huggingface.co/baselabs/elephant-1) (`/v1/systemone`), with the planned runner designed to fit OpenAI-compatible endpoints, Ollama, `llama-server`, and GitHub Models.
+- **Decision models, not chatty review bots.** Atomic single-predicate rules, flipped-option order checks, and confidence thresholds return clean `pass`, `violation`, or review-needed verdicts instead of paragraphs. The benchmark targets local decision models such as [baselabs/elephant-1](https://huggingface.co/baselabs/elephant-1) (`/v1/systemone`), and the CLI also supports local OpenAI-compatible and Ollama chat servers.
 - **Content-addressed incremental caching.** Edit a document or insert a paragraph at the top, and unchanged slices keep their verdicts without being re-read. The cache is checked before fetching assets or starting a model, so a fully cached run finishes with zero model startup.
 - **Built for existing schedulers.** Truing leaves syntax and style linting to your language tools. The repository ships root entry points for [`.pre-commit-hooks.yaml`](.pre-commit-hooks.yaml) (`prek` / `pre-commit`), [`lefthook.yml`](lefthook.yml), and the GitHub Actions composite [`action.yml`](action.yml), emitting structured JSON so checks stay reproducible.
-
-## Preview status (`0.1.0`)
-
-Truing is an early `0.1.0` preview with no crates.io release yet:
-
-- **Available today:** the Rust cache and replay interface in [`src/lib.rs`](src/lib.rs), offline unit tests, and the manual CPU benchmark over synthetic text with `baselabs/elephant-1` (`Q4_K_M`).
-- **Not yet shipped:** the `truing run` evaluation loop, model HTTP client, and generated JSON schemas. The preview CLI accepts `--version` and `--help`, and exits `2` for evaluation requests. Wire up the hooks and composite action only once `run` and schemas ship.
 
 ## Install
 
@@ -60,28 +53,43 @@ The [Vercel skills CLI](https://github.com/vercel-labs/skills) requires Node.js 
 
 ## Use
 
-In the `0.1.0` preview:
+Create [`rubric.yaml`](schemas/rubric.schema.json) in your project. This example asks one question about each paragraph in the README.
 
-```sh
-truing --version
-truing --help
-cargo test --locked
+```yaml
+schema_version: 1
+rules:
+  - id: tone
+    selector:
+      paths: ["README.md"]
+      extract: whole_file
+    primitive: noul
+    instructions: Does this text insult the reader?
+    flip: true
+    severity: block
 ```
 
-Once dependencies are fetched, `cargo test --locked` runs offline to verify content-addressed reuse and failure handling.
-
-The planned CLI contract invokes one evaluation per input set:
+Start a local model server that supports `/v1/systemone` on IPv4 loopback port 8080. Truing leaves model installation and startup to you. Both `validate` and `status` work offline.
 
 ```sh
-truing run PATH --rubric FILE --format json
+truing validate
+truing status
+truing run . --format json
+truing run --help
 ```
 
-Stdout is reserved for a single UTF-8 JSON object (`version: 1` and a `findings` array with `rule_id`, `path`, one-based `line`, `verdict`, and `cached`). Source text stays out of reports, and diagnostics go to stderr.
+Keep rules in the repository. Use `extends: rules/base.yaml` to append to one local rubric. Select a different entry file with [`truing.yaml`](schemas/config.schema.json) or `--rubric FILE`.
+
+Remote inference sends selected text to a server. It requires both `allow_remote: true` and a pinned HTTPS endpoint in host policy. Protected loopback-only projects stay local.
+
+For cross-run caching, pin the model identity in the [host policy](schemas/policy.schema.json). The server must return the pinned identity with each decision. Without a pin, decisions last for one invocation. See [host setup](docs/features/contracts.md#host-policy) for the file location and fields.
+
+A completed run prints one JSON object without source text. Diagnostics go to stderr. Chat protocols lack calibrated probabilities, so suspected violations produce `needs_review` and do not block a commit.
 
 | Exit code | Meaning |
 | --- | --- |
-| `0` | Complete coverage, no violations |
-| `1` | Complete coverage, one or more violations |
-| `2` | Invalid input or incomplete evaluation (discard partial results) |
+| `0` | No blocking findings, possibly suggestions or items to review |
+| `1` | At least one unexempted blocking violation |
+| `2` | Invalid configuration, input or privacy failure |
+| `3` | Backend or cache unavailable, or insufficient coverage |
 
-See the [evaluation contract](docs/features/contracts.md) and [constitution](CONSTITUTION.md) for boundaries and invariants.
+Use `truing eval gold.json` to score gold cases offline. See the [evaluation contract](docs/features/contracts.md) for examples, protocols and hooks.

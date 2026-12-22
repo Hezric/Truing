@@ -27,16 +27,9 @@ Truing 是一个单文件 Rust CLI，补的就是这两者之间的空缺：**�
 
 ## 核心机制
 
-- **决策模型，而非话痨评审机器人。** 单谓词原子规则、翻转选项复核与置信度门槛，只给出干净的通过、违规或待复核判定，不写长篇评语。基准测试面向 [baselabs/elephant-1](https://huggingface.co/baselabs/elephant-1)（`/v1/systemone`）等本地决策模型，后续运行器也将兼容 OpenAI 协议接口、Ollama、`llama-server` 与 GitHub Models。
+- **决策模型，而非话痨评审机器人。** 单谓词原子规则、翻转选项复核与置信度门槛，只给出干净的通过、违规或待复核判定，不写长篇评语。基准测试面向 [baselabs/elephant-1](https://huggingface.co/baselabs/elephant-1)（`/v1/systemone`）等本地决策模型，也支持本地 OpenAI 兼容接口和 Ollama 聊天服务。
 - **内容寻址的增量切片缓存。** 在文首补一段说明，其余未改动的切片直接复用既有结论，无需重读。程序会在下载资产或启动模型前先查缓存；全部命中时，零模型启动即可完成检查。
 - **天生交由现有工具链调度。** Truing 不吞并各语言自己的语法与风格检查。仓库根目录直接提供 [`.pre-commit-hooks.yaml`](.pre-commit-hooks.yaml)（`prek` / `pre-commit`）、[`lefthook.yml`](lefthook.yml) 与 GitHub Actions 复合动作 [`action.yml`](action.yml)，以结构化 JSON 输出保持检查结果稳定可复现。
-
-## 当前 `0.1.0` 预览边界
-
-Truing 仍处于 `0.1.0` 早期预览阶段，尚未发布到 crates.io：
-
-- **现在已有：** [`src/lib.rs`](src/lib.rs) 中的 Rust 缓存与重放接口、离线单元测试，以及基于合成文本和 `baselabs/elephant-1`（`Q4_K_M`）的手动 CPU 基准测试。
-- **尚未交付：** `truing run` 评估流程、模型 HTTP 客户端与生成的 JSON Schema。当前预览版 CLI 仅支持 `--version` 与 `--help`，遇到评估请求会直接返回退出码 `2`。请等 `run` 与 Schema 正式交付后再启用钩子与复合动作。
 
 ## 安装
 
@@ -60,28 +53,43 @@ cargo install --path . --locked
 
 ## 使用
 
-在当前 `0.1.0` 预览版中：
+在项目根目录创建 [`rubric.yaml`](schemas/rubric.schema.json)。例如，下面这条规则只检查一个问题，文档有没有侮辱读者。
 
-```sh
-truing --version
-truing --help
-cargo test --locked
+```yaml
+schema_version: 1
+rules:
+  - id: tone
+    selector:
+      paths: ["README.md"]
+      extract: whole_file
+    primitive: noul
+    instructions: Does this text insult the reader?
+    flip: true
+    severity: block
 ```
 
-首次下载依赖后，`cargo test --locked` 可离线验证内容寻址复用与错误处理行为。
-
-按规划，外部调度器每次针对一组输入调用：
+先在本机启动支持 `/v1/systemone` 的模型服务，默认使用 IPv4 回环地址的 8080 端口。Truing 不会自动下载模型或启动服务。`validate` 和 `status` 可离线运行。
 
 ```sh
-truing run PATH --rubric FILE --format json
+truing validate
+truing status
+truing run . --format json
+truing run --help
 ```
 
-标准输出仅用于单个 UTF-8 JSON 对象（`version: 1`，以及包含 `rule_id`、`path`、从 1 开始的 `line`、`verdict` 与 `cached` 的 `findings` 数组）。报告中不保留原文，诊断信息写入标准错误。
+规则随仓库保存。使用 `extends: rules/base.yaml` 可在一份仓内基础规则上追加规则。要换入口文件，可用 [`truing.yaml`](schemas/config.schema.json) 或 `--rubric FILE` 指定。
+
+远程推理会将选中的文本发送到服务器。宿主策略必须同时设置 `allow_remote: true` 并指定 HTTPS 端点。限制为回环访问的项目仍只在本地运行。
+
+要跨进程复用结果，请在[宿主策略](schemas/policy.schema.json)中固定模型标识。服务端每次响应都必须返回匹配的标识。未固定时只在本次运行中复用结果。文件位置与字段见[宿主设置](docs/features/contracts.md#host-policy)。
+
+`run` 成功完成时向标准输出写入一个 JSON 对象，不包含源文。诊断信息写入标准错误。聊天协议没有校准过的概率，疑似违规会标为 `needs_review`，不会拦截提交。
 
 | 退出码 | 含义 |
 | --- | --- |
-| `0` | 完整覆盖，无违规 |
-| `1` | 完整覆盖，存在违规 |
-| `2` | 输入无效或评估未完成（丢弃部分结果） |
+| `0` | 无阻断项，可能有建议或待复核项 |
+| `1` | 存在未豁免的阻断违规 |
+| `2` | 配置、输入或隐私检查未通过 |
+| `3` | 后端或缓存不可用，或检查覆盖不足 |
 
-边界与不变量见[评估约定](docs/features/contracts.md)与[项目宪法](CONSTITUTION.md)。
+用 `truing eval gold.json` 离线计算金样指标。样例、接口和钩子说明见[评估约定](docs/features/contracts.md)。

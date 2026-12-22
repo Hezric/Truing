@@ -2,6 +2,11 @@
 header = "# Changelog\n\n"
 body = """
 {% if version %}## [{{ version | trim_start_matches(pat="v") }}]{% else %}## [Unreleased]{% endif %}
+{% if version == "v0.1.0" %}
+Check repository prose against local rules and reuse decisions as paragraphs move. Start a local model server and configure a rubric before running the checks.
+{% else %}
+This update includes the changes listed below.
+{% endif -%}
 {% for group, commits in commits | group_by(attribute="group") %}
 ### {{ group }}
 {% for commit in commits %}

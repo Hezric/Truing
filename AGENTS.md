@@ -5,7 +5,7 @@ Truing is a public Rust product for local semantic checks.
 
 ## Authorities
 
-Start with the [README](README.md). Before changing principles read the [constitution](CONSTITUTION.md).
+Start with the [README](README.md). Check [project rules](.config/truing/rubric.yaml) with the Rust tests and run `truing validate` after changing them.
 
 ## Verification
 

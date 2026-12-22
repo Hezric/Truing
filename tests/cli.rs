@@ -1,0 +1,243 @@
+use serde_json::{Value, json};
+use std::{
+    fs,
+    process::{Command, Output},
+    time::Duration,
+};
+use tempfile::TempDir;
+use tiny_http::{Response, Server};
+
+const RULE: &str = r#"schema_version: 1
+rules:
+  - id: tone
+    selector:
+      paths: ["*.md"]
+      extract: whole_file
+    primitive: noul
+    instructions: Does this text insult the reader?
+    flip: true
+    severity: block
+"#;
+
+fn repo() -> TempDir {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path();
+    fs::write(dir.join("rubric.yaml"), RULE).unwrap();
+    root
+}
+fn cli(root: &TempDir, args: &[&str], code: i32) -> Output {
+    let output = Command::new(env!("CARGO_BIN_EXE_truing"))
+        .args(args)
+        .current_dir(root.path())
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(code), "{output:?}");
+    output
+}
+fn report(output: Output) -> Value {
+    serde_json::from_slice(&output.stdout).unwrap()
+}
+#[test]
+fn commands_and_closed_config() {
+    let root = repo();
+    assert!(
+        String::from_utf8(cli(&root, &["--version"], 0).stdout)
+            .unwrap()
+            .contains(env!("CARGO_PKG_VERSION"))
+    );
+    cli(&root, &["--help"], 0);
+    cli(&root, &["validate"], 0);
+    assert_eq!(report(cli(&root, &["status"], 0))["rules"][0]["id"], "tone");
+    cli(&root, &["run", "."], 3);
+    cli(&root, &["validate", "--rubric", "../outside"], 2);
+    fs::write(root.path().join("gold.json"),r#"[{"expected":"violation","actual":"violation","probability":0.9},{"expected":"pass","actual":"needs_review"}]"#).unwrap();
+    let stats = report(cli(&root, &["eval", "gold.json"], 0));
+    assert_eq!(stats["accuracy"], 1.0);
+    assert_eq!(stats["coverage"], 0.5);
+    assert!((stats["brier_score"].as_f64().unwrap() - 0.01).abs() < 1e-8);
+    for config in [
+        "schema_version: 2",
+        "schema_version: 1\nendpoint: http://example.invalid",
+        "schema_version: 1\nmodel_sha256: xyz",
+    ] {
+        fs::write(root.path().join("truing.yaml"), config).unwrap();
+        cli(&root, &["validate"], 2);
+    }
+}
+
+#[test]
+fn preflight_before_inference_and_cross_process_reuse() {
+    let root = repo();
+    let server = Server::http("127.0.0.1:0").unwrap();
+    let port = server.server_addr().to_ip().unwrap().port().to_string();
+    let args = [
+        "run",
+        ".",
+        "--port",
+        &port,
+        "--model-sha256",
+        &"a".repeat(64),
+        "--cache-dir",
+        ".local-state",
+        "--format",
+        "json",
+    ];
+    let doc = root.path().join("a.md");
+    fs::write(&doc, "Original paragraph.").unwrap();
+    let other = root.path().join("z.md");
+    fs::write(&other, "password: Abcdefgh123456789").unwrap();
+    let denied = cli(&root, &args, 2);
+    assert!(denied.stdout.is_empty());
+    assert!(!String::from_utf8_lossy(&denied.stderr).contains("Abcdefgh"));
+    assert!(server.try_recv().unwrap().is_none());
+    fs::remove_file(other).unwrap();
+    let worker = std::thread::spawn(move || {
+        for (state, choice, first) in [
+            ("Original paragraph.", "pass", "pass"),
+            ("New paragraph.", "violation", "pass"),
+            ("New paragraph.", "violation", "violation"),
+        ] {
+            let mut request = server
+                .recv_timeout(Duration::from_secs(8))
+                .unwrap()
+                .unwrap();
+            let body: Value = serde_json::from_reader(request.as_reader()).unwrap();
+            assert_eq!(body["state"], state);
+            assert_eq!(
+                body["questions"]["tone"]["criteria"]
+                    .as_object()
+                    .unwrap()
+                    .keys()
+                    .next()
+                    .unwrap(),
+                first
+            );
+            request
+                .respond(Response::from_string(
+                    json!({"model_sha256":"a".repeat(64),"answers":{"tone":{"choice":choice,"probability":0.98}}}).to_string(),
+                ))
+                .unwrap();
+        }
+    });
+    let initial = report(cli(&root, &args, 0));
+    assert_eq!(initial["findings"][0]["cached"], false);
+    fs::write(&doc, "New paragraph.\n\nOriginal paragraph.").unwrap();
+    let edited = report(cli(&root, &args, 1));
+    worker.join().unwrap();
+    assert_eq!(edited["findings"][1]["line"], 3);
+    assert_eq!(edited["findings"][1]["cached"], true);
+    assert!(!edited.to_string().contains("paragraph"));
+    let cached = report(cli(&root, &args, 1));
+    assert!(
+        cached["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|f| f["cached"] == true)
+    );
+    let rubric = root.path().join("rubric.yaml");
+    fs::write(
+        &rubric,
+        RULE.replace("severity: block", "severity: advisory"),
+    )
+    .unwrap();
+    assert_eq!(
+        report(cli(&root, &args, 0))["findings"][0]["disposition"],
+        "suggestion"
+    );
+    fs::write(
+        rubric,
+        RULE.replace("flip: true", "flip: true\n    min_confidence: 0.99"),
+    )
+    .unwrap();
+    cli(&root, &args, 3);
+}
+
+#[test]
+fn local_base_is_append_only() {
+    let root = repo();
+    let base = root.path().join("base.yaml");
+    let local = root.path().join("rubric.yaml");
+    fs::write(&base, RULE).unwrap();
+    let extension = "schema_version: 1\nextends: base.yaml\n";
+    fs::write(&local, extension).unwrap();
+    let sha = report(cli(&root, &["validate"], 0))["rules"][0]["rule_sha"].clone();
+    let extra = RULE.replace("schema_version: 1\n", extension);
+    fs::write(&local, &extra).unwrap();
+    cli(&root, &["validate"], 2);
+    let bindings = format!(
+        "exemptions:\n  tone:\n    - path: a.md\n      slice_sha: '{}'\n      rule_sha: '{}'\n      reason: approved\n      expires: '2000-01-01'\n",
+        "b".repeat(64),
+        sha.as_str().unwrap()
+    );
+    fs::write(
+        &local,
+        extra.replace("id: tone", "id: language") + &bindings,
+    )
+    .unwrap();
+    let output = report(cli(&root, &["status"], 0));
+    assert_eq!(output["rules"][0]["expired_exemptions"], 1);
+    assert_eq!(output["rules"][1]["id"], "language");
+    fs::write(
+        &local,
+        extension.to_owned() + &bindings.replace("tone:", "missing:"),
+    )
+    .unwrap();
+    cli(&root, &["validate"], 2);
+    for path in [
+        "../base.yaml",
+        "https://example.invalid/rules",
+        "/base.yaml",
+        "C:/base.yaml",
+    ] {
+        fs::write(&local, extension.replace("base.yaml", path)).unwrap();
+        cli(&root, &["validate"], 2);
+    }
+    fs::write(&local, extension).unwrap();
+    fs::write(base, extra).unwrap();
+    cli(&root, &["validate"], 2);
+}
+
+#[test]
+fn repository_rules_cover_the_contract_and_keep_linters_external() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let config = truing::rules::load_config(root).unwrap();
+    let rubric = truing::rules::load_rubric(root, config.rubric.as_deref()).unwrap();
+    assert_eq!(
+        rubric
+            .rules
+            .iter()
+            .map(|r| r.id.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "local-by-default",
+            "cache-before-inference",
+            "external-linters"
+        ]
+    );
+    for rule in rubric.rules {
+        let (pieces, stats) = rule.collect(root, None).unwrap();
+        assert_eq!(stats.blocked + stats.parse_errors, 0, "{stats:?}");
+        assert!(!pieces.is_empty());
+    }
+    let repo = repo();
+    cli(&repo, &["run", "--linter", "clippy"], 2);
+    fs::write(
+        repo.path().join("truing.yaml"),
+        "schema_version: 1\nlinter: clippy\n",
+    )
+    .unwrap();
+    cli(&repo, &["validate"], 2);
+}
+
+#[test]
+fn unavailable_backend_returns_three_without_a_partial_report() {
+    let repo = repo();
+    fs::write(repo.path().join("a.md"), "Synthetic input.").unwrap();
+    let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = socket.local_addr().unwrap().port().to_string();
+    drop(socket);
+    let output = cli(&repo, &["run", "--no-state", "--port", &port], 3);
+    assert!(output.stdout.is_empty());
+    assert!(!output.stderr.is_empty());
+}

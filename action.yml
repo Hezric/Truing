@@ -4,4 +4,4 @@ runs:
   using: composite
   steps:
     - shell: bash
-      run: truing run . --rubric rubric.yaml --format json
+      run: truing run . --format json

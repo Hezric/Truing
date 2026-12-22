@@ -2,10 +2,48 @@
 
 [The Rust API](../../src/lib.rs) owns the extraction, result store and inference interfaces. Supply stable text units to `Profile::check`. A rule or profile change invalidates decisions. The result key includes the exact state, independent of its display path, line and sequence. Include any decision-relevant context in the state. Replay binds the verdict to the current location. Errors propagate without storing a verdict.
 
-The asset cache holds verified model files by digest. Only an inference miss may consult it or start a server. The preview result store lives in memory. Run `cargo test --locked` to verify reuse and failure behavior. The manual CPU benchmark measures this same store over pre-sliced synthetic text with the [Q4_K_M decision build](https://huggingface.co/waseigo/elephant-1-decision-GGUF/tree/6494b79c57cdac75edccf3661889975618175b3b) of [baselabs/elephant-1](https://huggingface.co/baselabs/elephant-1). Cold startup starts after asset verification. Warm startup restarts the process with local files. Token counts cover state text alone.
+The manual CPU benchmark measures this same store over pre-sliced synthetic text with the [Q4_K_M decision build](https://huggingface.co/waseigo/elephant-1-decision-GGUF/tree/6494b79c57cdac75edccf3661889975618175b3b) of [baselabs/elephant-1](https://huggingface.co/baselabs/elephant-1). Cold startup starts after asset verification. Warm startup restarts the process with local files. Token counts cover state text alone.
 
-## Planned CLI
+## Local inputs
 
-External schedulers invoke `truing run PATH --rubric FILE --format json` once per input set. The scheduler runs language linters separately. Reserve stdout for a single UTF-8 JSON object with integer `version` 1 and a `findings` array. Each entry carries `rule_id`, `path`, one-based `line`, `verdict` (`pass` or `violation`) and boolean `cached`. Keep source text out of reports. Diagnostics go to stderr.
+The [rubric](../../schemas/rubric.schema.json) defaults to `rubric.yaml`. The optional [`truing.yaml`](../../schemas/config.schema.json) may name a different repository-relative `rubric`. An explicit `--rubric` wins. Selectors and choice sources resolve from the project root. Quote glob patterns. Each rule evaluates one predicate. Use English instructions and quote short literal terms. The CLI checks cross-field constraints, date limits, repository boundaries and predicate complexity beyond the structural schemas.
 
-Exit 0 indicates complete coverage without violations, 1 indicates complete coverage with violations, and 2 indicates invalid input or incomplete evaluation. Discard partial results on exit 2. The preview returns 2 for every run request. Enable hooks and the composite action only once the CLI and generated schemas ship.
+The binary decision prompt incorporates the primitive, instructions, criteria and violation labels. A `noul` question asks directly about a violation. For `choice`, supply at least two named criteria and identify the violating labels in `violation_options`. For `score`, describe the violating score in the instructions. The output remains binary. A `note_fact` prefilter skips recognizable factual notes before inference. A missing selection requires `allow_empty: true`.
+
+A rubric can name one base using `extends: rules/base.yaml`. Resolve that file from the project root. URLs, absolute paths, traversal, links outside the repository, duplicate rule IDs and nested inheritance are errors. Base rules come first. Local `rules` append new IDs. Top-level `exemptions` maps existing rule IDs to lists of exemption bindings. Unknown IDs fail validation. No remote loading, commands or field merging occur.
+
+## Host policy
+
+The CLI reads [policy.yaml](../../schemas/policy.schema.json) from `~/.config/truing/policy.yaml`, using the operating system account profile. This file is optional. Repository configuration cannot select the policy, endpoint or model identity. Here is a minimal host policy for a server reporting a stable system fingerprint.
+
+```yaml
+schema_version: 1
+endpoint: http://127.0.0.1:8080
+expected_fingerprint: example-revision
+```
+
+Use absolute directory paths for `deny_roots`, `loopback_only_roots` and `advisory_only_roots`. The CLI resolves directory links and applies each restriction to the entire requested tree if it overlaps a protected directory, including when invoked from a parent. Denials precede repository reads. Advisory mode turns blocking violations into suggestions, including cache hits. Configuration, privacy and coverage errors still fail.
+
+The default `systemone` protocol uses `/v1/systemone`. Chat protocols require `--model NAME`. Select `--backend openai` for `/v1/chat/completions` or `--backend ollama` for `/api/chat`. Ollama defaults to port 11434, the others to 8080. A host endpoint pins the base URL and a conflicting `--port` fails. The `github-models` adapter targets `https://models.github.ai/inference/chat/completions`. Redirects and environment proxies are disabled.
+
+Inference is local by default. Remote requests send the selected source and rule text. They require both `allow_remote: true` and an explicit HTTPS base `endpoint` in host policy. A loopback-only root always blocks remote access. For GitHub Models set `endpoint: https://models.github.ai/inference` and use `--backend github-models --model NAME`. The CLI reads `GITHUB_TOKEN` only on a cache miss after policy approval. For an approved remote OpenAI-compatible server, use `--backend openai --model NAME` and optionally supply `TRUING_OPENAI_API_KEY`. Never put tokens in a URL or repository file. Neither token grants permission to send text.
+
+The CLI does not download model assets. The CPU benchmark verifies SHA-256 before using downloaded assets. A fully cached run requires no model downloads, server startup or inference.
+
+## Decisions and caching
+
+A primary pass takes one call. A suspected violation needs a second call with reversed choices. Only matching native violations with both chosen probabilities at or above the rule threshold are confirmed. All other suspected violations need review. The cache stores confirmed verdicts only. Severity and time-limited exemptions are applied again on replay. An exemption binds the repository path, exact slice digest and rule digest, with a reason and creation or expiry date. Creation alone gives 30 days, with a maximum lifetime of 90 days.
+
+Pin `expected_fingerprint` or a lowercase 64-digit hexadecimal `model_sha256` in host policy to enable persistent caching under `~/.cache/truing`. Every uncached response must include matching top-level `system_fingerprint` and/or `model_sha256` fields for all configured pins. This checks what the server reports. It cannot independently attest to the loaded weights. A server without identity metadata can run without pins and use in-memory caching. A stricter `--model-sha256` is allowed. `--no-state` disables disk caching while retaining identity checks. The `--cache-dir DIR` override is unavailable with host-pinned identity.
+
+## Reports and schedulers
+
+Install the CLI on PATH and provide a local server for cache misses. The pre-commit hook, Lefthook command and composite action each invoke `truing run . --format json` once per workspace. Language linters run separately.
+
+A complete run emits a UTF-8 JSON object with integer `version` 1, `skipped` and `findings`. Each finding has `rule_id`, `path`, one-based `line`, `verdict` (pass, violation, needs_review), `disposition` and boolean `cached`. Diagnostics go to stderr. Exit priority is 2 (configuration or privacy), 3 (unavailable or incomplete), 1 (blocking), then 0. Discard results on 2 or 3.
+
+For offline calibration, run `truing eval gold.json` on an array of recorded decisions. The optional probability is the native probability of violation. Omit it for chat. Accuracy excludes reviews, coverage counts confirmed decisions, and Brier score uses only supplied probabilities.
+
+```json
+[{"expected":"violation","actual":"violation","probability":0.91},{"expected":"pass","actual":"needs_review"}]
+```
