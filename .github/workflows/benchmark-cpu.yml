@@ -1,0 +1,17 @@
+name: CPU benchmark
+on: workflow_dispatch
+permissions:
+  contents: read
+jobs:
+  benchmark:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - run: cargo build --locked --release --example replay
+      - name: Measure CPU inference and incremental replay
+        env:
+          MODEL_SHA: 5bc2a8f7c707da1680b49a3984a762478733f894eb38c9b4d07babf2f0004b6a
+        run: python3 -u tools/benchmark.py

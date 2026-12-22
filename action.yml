@@ -1,0 +1,7 @@
+name: Truing
+description: Run a preinstalled Truing CLI against the workspace
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      run: truing run . --rubric rubric.yaml --format json

@@ -1,0 +1,71 @@
+name: Release
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing signed tag to retry after repairing the workflow
+        required: true
+permissions:
+  contents: write
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    env:
+      RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+      # JSON object mapping each version file to its field path; replace for this project.
+      VERSION_FIELDS: '{"Cargo.toml":["package","version"]}'
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          ref: refs/tags/${{ inputs.tag || github.ref_name }}
+      - name: Validate release source
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          # Checkout can dereference an annotated tag during push-event SHA validation.
+          git fetch --force origin "refs/tags/$RELEASE_TAG:refs/tags/$RELEASE_TAG"
+          test "$(git cat-file -t "$RELEASE_TAG")" = tag
+          gh api "repos/$GITHUB_REPOSITORY/git/tags/$(git rev-parse "$RELEASE_TAG")" --jq '.verification.verified' | grep -qx true
+          test "$(git rev-parse "$RELEASE_TAG^{}")" = "$(git rev-parse HEAD)"
+          git merge-base --is-ancestor HEAD origin/main
+          python3 - <<'PY'
+          import json, os, pathlib, tomllib
+          fields = json.loads(os.environ['VERSION_FIELDS'])
+          if not isinstance(fields, dict) or not fields:
+              raise ValueError('VERSION_FIELDS must declare version files and field paths')
+          version = os.environ['RELEASE_TAG'][1:]
+          for filename, keys in fields.items():
+              path = pathlib.Path(filename)
+              if not isinstance(keys, list) or not keys or not all(isinstance(k, str) and k for k in keys):
+                  raise ValueError(f'{filename}: expected a nonempty field path')
+              with path.open('rb') as source:
+                  if path.suffix == '.toml':
+                      value = tomllib.load(source)
+                  elif path.suffix == '.json':
+                      value = json.load(source)
+                  else:
+                      raise ValueError(f'{filename}: unsupported version file')
+              for key in keys:
+                  value = value[key]
+              if value != version:
+                  raise ValueError(f'{filename}: version {value!r} does not match {version!r}')
+          PY
+      - name: Test
+        run: cargo test --locked
+      - name: Package
+        run: cargo build --release --locked && mkdir dist && cp target/release/truing dist/truing-linux-x86_64
+      - name: Check extracted documentation
+        run: python3 tools/product_policy.py --package "."
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd dist
+          sha256sum * > SHA256SUMS
+          cd ..
+          python3 tools/product_policy.py --release "${RELEASE_TAG#v}" > release-notes.md
+          gh release create "$RELEASE_TAG" dist/* --verify-tag --title "Truing ${RELEASE_TAG#v}" --notes-file release-notes.md

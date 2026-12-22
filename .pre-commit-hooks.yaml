@@ -1,0 +1,5 @@
+- id: truing
+  name: Truing
+  language: system
+  entry: truing run . --rubric rubric.yaml --format json
+  pass_filenames: false

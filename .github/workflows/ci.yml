@@ -1,0 +1,76 @@
+name: CI
+on:
+  push:
+  pull_request:
+    types: [opened, synchronize, reopened, edited]
+permissions:
+  contents: read
+  pull-requests: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - run: cargo fmt --check
+      - run: cargo test --locked
+      - run: cargo build --release --locked
+      - run: target/release/truing --version | grep -E '^truing [0-9]+[.][0-9]+[.][0-9]+$'
+  policy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: commit-check/commit-check-action@v2
+        with:
+          branch: ${{ github.event_name != 'push' && github.event.pull_request.user.login != 'dependabot[bot]' }}
+          pr-title: ${{ github.event_name == 'pull_request' }}
+      - name: Check exact branch name
+        if: github.event_name == 'pull_request' || github.ref_type == 'branch'
+        env:
+          AUTHOR: ${{ github.event.pull_request.user.login }}
+          BRANCH: ${{ github.head_ref || github.ref_name }}
+          EVENT: ${{ github.event_name }}
+        run: |
+          if [[ "$EVENT" == pull_request && "$AUTHOR" == "dependabot[bot]" && "$BRANCH" == dependabot/* ]]; then exit 0; fi
+          if [[ "$EVENT" == push && "$BRANCH" == dependabot/* && "${{ github.actor }}" == "dependabot[bot]" ]]; then exit 0; fi
+          if [[ "$EVENT" == pull_request || "$BRANCH" != main ]]; then
+            [[ "$BRANCH" =~ ^(feat|fix|perf|refactor|docs|style|test|build|ci|chore|revert)/[a-z0-9]+(-[a-z0-9]+)*$ ]]
+          fi
+      - name: Test bot identity checks
+        run: python3 tools/test_product_policy.py
+      - name: Check product documentation
+        run: python3 tools/product_policy.py
+      - name: Check squash message
+        if: github.event_name == 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_LOGIN: ${{ github.event.pull_request.user.login }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+        run: python3 tools/product_policy.py --pr
+      - name: Check every pushed commit
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BEFORE: ${{ github.event.before }}
+        run: |
+          python3 - <<'PY'
+          import os, subprocess
+          from tools.product_policy import message
+          def git(*args):
+              return subprocess.check_output(['git', *args], text=True).strip()
+          before = os.environ['BEFORE']
+          known = before.strip('0') and subprocess.run(['git', 'cat-file', '-e', before + '^{commit}'], capture_output=True).returncode == 0
+          if not known:
+              base = subprocess.run(['git', 'merge-base', 'HEAD', 'origin/main'], capture_output=True, text=True)
+              if base.returncode not in (0, 1, 128):
+                  base.check_returncode()
+              before = base.stdout.strip() if base.returncode == 0 and base.stdout.strip() != git('rev-parse', 'HEAD') else ''
+          rev = f'{before}..HEAD' if before else 'HEAD'
+          for sha in git('rev-list', rev).splitlines():
+              message(git('show', '-s', '--format=%B', sha), sha=sha)
+          PY
