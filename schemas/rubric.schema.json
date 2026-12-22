@@ -1,0 +1,260 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "RubricFile",
+  "type": "object",
+  "properties": {
+    "schema_version": {
+      "type": "integer",
+      "format": "uint32",
+      "minimum": 1,
+      "maximum": 1
+    },
+    "extends": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "rules": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/RuleFile"
+      },
+      "default": []
+    },
+    "exemptions": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "array",
+        "items": {
+          "$ref": "#/$defs/Binding"
+        }
+      },
+      "default": {}
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "schema_version"
+  ],
+  "$defs": {
+    "RuleFile": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^[a-z0-9]+(-[a-z0-9]+)*$"
+        },
+        "selector": {
+          "$ref": "#/$defs/Selector"
+        },
+        "primitive": {
+          "$ref": "#/$defs/Primitive"
+        },
+        "severity": {
+          "$ref": "#/$defs/Severity"
+        },
+        "instructions": {
+          "type": "string",
+          "minLength": 1
+        },
+        "axis_definitions": {
+          "type": "string",
+          "default": ""
+        },
+        "criteria": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Options"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "violation_options": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": []
+        },
+        "choices_from": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ChoicesFrom"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "exemptions": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Binding"
+          },
+          "default": []
+        },
+        "allow_empty": {
+          "type": "boolean",
+          "default": false
+        },
+        "min_confidence": {
+          "type": "number",
+          "format": "double",
+          "maximum": 1.0,
+          "default": 0.8,
+          "exclusiveMinimum": 0.5
+        },
+        "flip": {
+          "type": "boolean",
+          "const": true
+        },
+        "prefilter": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Prefilter"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "selector",
+        "primitive",
+        "severity",
+        "instructions",
+        "flip"
+      ]
+    },
+    "Selector": {
+      "type": "object",
+      "properties": {
+        "paths": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "minItems": 1
+        },
+        "extract": {
+          "$ref": "#/$defs/ExtractKind"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "paths",
+        "extract"
+      ]
+    },
+    "ExtractKind": {
+      "type": "string",
+      "enum": [
+        "whole_file",
+        "structured_items",
+        "note_fact_residual",
+        "markdown_items",
+        "markdown_sections",
+        "frontmatter"
+      ]
+    },
+    "Primitive": {
+      "type": "string",
+      "enum": [
+        "noul",
+        "choice",
+        "score"
+      ]
+    },
+    "Severity": {
+      "type": "string",
+      "enum": [
+        "advisory",
+        "block"
+      ]
+    },
+    "Options": {
+      "anyOf": [
+        {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
+        {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      ]
+    },
+    "ChoicesFrom": {
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": "string"
+        },
+        "keys": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "path",
+        "keys"
+      ]
+    },
+    "Binding": {
+      "type": "object",
+      "properties": {
+        "path": {
+          "type": "string"
+        },
+        "slice_sha": {
+          "type": "string"
+        },
+        "rule_sha": {
+          "type": "string"
+        },
+        "reason": {
+          "type": "string"
+        },
+        "created": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "expires": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "path",
+        "slice_sha",
+        "rule_sha",
+        "reason"
+      ]
+    },
+    "Prefilter": {
+      "type": "string",
+      "enum": [
+        "none",
+        "note_fact"
+      ]
+    }
+  }
+}

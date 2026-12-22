@@ -1,4 +1,8 @@
-use sha2::{Digest, Sha256};
+pub mod cache;
+pub mod engine;
+pub mod extract;
+pub mod policy;
+pub mod rules;
 use std::collections::HashMap;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -17,7 +21,8 @@ pub struct Slice {
 pub trait Extractor {
     fn extract(&self, rule: &Rule, path: &str, text: &str) -> Result<Vec<Slice>, String>;
 }
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Verdict {
     Pass,
     Violation,
@@ -60,14 +65,7 @@ impl Profile<'_> {
         results: &mut impl Results,
         engine: &mut impl Engine,
     ) -> Result<Finding, String> {
-        let mut hash = Sha256::new();
-        hash.update(b"truing-v1");
-        hash.update(self.model_sha256);
-        for part in [self.revision, &rule.id, &rule.semantics, &slice.state] {
-            hash.update((part.len() as u64).to_be_bytes());
-            hash.update(part.as_bytes());
-        }
-        let key = hash.finalize().into();
+        let key = cache::content_key(self, rule, &slice.state);
         let hit = results.lookup(&key)?;
         let verdict = match hit {
             Some(v) => v,

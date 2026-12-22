@@ -1,4 +1,4 @@
 pre-commit:
   commands:
     truing:
-      run: truing run . --rubric rubric.yaml --format json
+      run: truing run . --format json

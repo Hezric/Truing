@@ -1,3 +1,3 @@
 # Schemas
 
-Reserve `report.schema.json` and `rubric.schema.json` for generated schemas. Before enabling integrations, generate them from the Rust wire types and fail CI on drift. See the [interface](../docs/features/contracts.md).
+Run `cargo run --locked --example schemas` from the repository root after changing the [rubric and project types](../src/rules.rs) or [host policy](../src/policy.rs). CI checks the generated files for drift. See the [evaluation contract](../docs/features/contracts.md) for semantic validation.

@@ -1,0 +1,26 @@
+schema_version: 1
+rules:
+  - id: local-by-default
+    selector:
+      paths: [docs/features/contracts.md]
+      extract: markdown_sections
+    primitive: noul
+    instructions: Does this section allow sending source to a remote server without explicit host permission?
+    flip: true
+    severity: block
+  - id: cache-before-inference
+    selector:
+      paths: [docs/features/contracts.md]
+      extract: markdown_sections
+    primitive: noul
+    instructions: Does this section require model work when every decision is already cached?
+    flip: true
+    severity: block
+  - id: external-linters
+    selector:
+      paths: [docs/features/contracts.md]
+      extract: markdown_sections
+    primitive: noul
+    instructions: Does this section make Truing responsible for running language linters?
+    flip: true
+    severity: block

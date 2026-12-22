@@ -1,14 +1,376 @@
-use std::process::ExitCode;
-fn main() -> ExitCode {
-    match std::env::args_os().skip(1).collect::<Vec<_>>().as_slice() {
-        [flag] if flag == "--version" => println!("truing {}", env!("CARGO_PKG_VERSION")),
-        [flag] if flag == "--help" => {
-            println!("truing --version | --help\nPreview: run is unavailable.")
+use clap::{Args, Parser, Subcommand, ValueEnum};
+use serde_json::{Value, json};
+use std::{collections::HashMap, fs, path::PathBuf, process::ExitCode};
+use std::{path::Path, sync::Arc};
+use truing::policy::{Policy, account_home};
+use truing::{
+    Profile, Slice,
+    cache::{DiskCache, Exemption, Severity},
+    engine::*,
+    extract::{resolve_repo_file, safe_root},
+    rules::{self, SCHEMA_VERSION, load_config, load_rubric},
+};
+
+#[derive(Parser)]
+#[command(version, about)]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+#[derive(Subcommand)]
+enum Command {
+    /// Check the local configuration, rubric and rule bindings without inference.
+    Validate(Project),
+    /// Evaluate selected text using the host policy (local by default).
+    Run(Run),
+    /// Measure accuracy, coverage and Brier score from a JSON array of gold cases.
+    Eval { gold: PathBuf },
+    /// Show active rules and cache configuration without contacting a server.
+    Status(Project),
+}
+#[derive(Args)]
+struct Project {
+    #[arg(default_value = ".")]
+    path: PathBuf,
+    /// Rubric relative to the project root.
+    #[arg(long)]
+    rubric: Option<PathBuf>,
+}
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum Backend {
+    Systemone,
+    Openai,
+    Ollama,
+    GithubModels,
+}
+#[derive(Args)]
+struct Run {
+    #[command(flatten)]
+    project: Project,
+    #[arg(long,default_value="json",value_parser=["json"])]
+    format: String,
+    #[arg(long, value_enum, default_value = "systemone")]
+    backend: Backend,
+    /// Local IPv4 loopback port (8080 or 11434 for Ollama).
+    #[arg(long,value_parser=clap::value_parser!(u16).range(1..))]
+    port: Option<u16>,
+    /// Model name required for chat protocols.
+    #[arg(long, default_value = "")]
+    model: String,
+    /// Require this model digest in every response, subject to host policy.
+    #[arg(long)]
+    model_sha256: Option<String>,
+    /// Disable persistent decisions.
+    #[arg(long, conflicts_with = "cache_dir")]
+    no_state: bool,
+    /// Override the per-user cache directory.
+    #[arg(long)]
+    cache_dir: Option<PathBuf>,
+}
+impl Run {
+    fn port(&self) -> u16 {
+        self.port
+            .unwrap_or(if matches!(self.backend, Backend::Ollama) {
+                11434
+            } else {
+                8080
+            })
+    }
+
+    fn endpoint(&self, policy: &Policy) -> Result<String, EngineError> {
+        if matches!(self.backend, Backend::GithubModels) {
+            if self.port.is_some() {
+                return Err(EngineError::Config(
+                    "GitHub Models uses a fixed endpoint".into(),
+                ));
+            }
+            return Ok(GITHUB_MODELS_ENDPOINT.into());
         }
-        _ => {
-            eprintln!("truing: evaluation unavailable in this preview");
-            return ExitCode::from(2);
+        if self.port.is_none()
+            && let Some(endpoint) = &policy.endpoint
+        {
+            return Ok(endpoint.clone());
+        }
+        Ok(format!("http://127.0.0.1:{}", self.port()))
+    }
+    fn backend(
+        &self,
+        url: &str,
+        policy: &Arc<Policy>,
+        transport: &UreqTransport,
+    ) -> Result<DecisionBackend<UreqTransport>, EngineError> {
+        let config = match self.backend {
+            Backend::Systemone => BackendConfig::systemone(url),
+            Backend::Openai => {
+                let token = if !truing::policy::loopback(url)? {
+                    std::env::var("TRUING_OPENAI_API_KEY").ok()
+                } else {
+                    None
+                };
+                BackendConfig::openai_compatible(url, &self.model, token)
+            }
+            Backend::Ollama => BackendConfig::ollama(url, &self.model),
+            Backend::GithubModels => BackendConfig::github_models(
+                &self.model,
+                std::env::var("GITHUB_TOKEN").map_err(|_| {
+                    EngineError::Unavailable("GitHub Models requires GITHUB_TOKEN".into())
+                })?,
+            ),
+        };
+        Ok(DecisionBackend::new(config, transport.clone())?.with_policy(Arc::clone(policy)))
+    }
+}
+fn execute(cmd: &Command, home: &Path) -> Result<(u8, Value), EngineError> {
+    let mut policy = Policy::load(home)?;
+    let project = match cmd {
+        Command::Eval { gold } => {
+            let root = safe_root(std::path::Path::new(".")).map_err(EngineError::Privacy)?;
+            policy.check_path(&root)?;
+            let path = resolve_repo_file(&root, gold).map_err(EngineError::Privacy)?;
+            let data = fs::read(path).map_err(|e| EngineError::Config(e.to_string()))?;
+            let cases: Vec<GoldCase> = serde_json::from_slice(&data)
+                .map_err(|_| EngineError::Config("invalid gold cases".into()))?;
+            let stats = CalibrationStats::from_gold(&cases)?;
+            return Ok((
+                if stats.total == 0 { 3 } else { 0 },
+                json!({"version":SCHEMA_VERSION,"total":stats.total,"accuracy":stats.accuracy(),"coverage":stats.coverage(),"brier_score":stats.brier_score(),"needs_review":stats.needs_review}),
+            ));
+        }
+        Command::Validate(p) | Command::Status(p) => p,
+        Command::Run(run) => &run.project,
+    };
+    let root = safe_root(&project.path).map_err(EngineError::Privacy)?;
+    policy.check_path(&root)?;
+    let mut endpoint = String::new();
+    let mut transport = UreqTransport::default();
+    let mut cache_path = None;
+    if let Command::Run(run) = cmd {
+        endpoint = run.endpoint(&policy)?;
+        transport = UreqTransport::for_project(&policy, &root, &endpoint)?;
+        if endpoint == GITHUB_MODELS_ENDPOINT && !matches!(run.backend, Backend::GithubModels) {
+            return Err(EngineError::Config(
+                "select --backend github-models for the GitHub Models endpoint".into(),
+            ));
+        }
+        if run.cache_dir.is_some()
+            && (policy.model_sha256.is_some() || policy.expected_fingerprint.is_some())
+        {
+            return Err(EngineError::Config(
+                "host-pinned decisions use the account cache".into(),
+            ));
+        }
+        policy.check_digest(run.model_sha256.as_deref())?;
+        if !run.no_state && (policy.model_sha256.is_some() || policy.expected_fingerprint.is_some())
+        {
+            let path = run
+                .cache_dir
+                .clone()
+                .unwrap_or_else(|| home.join(".cache/truing"));
+            cache_path = Some(policy.cache_path(&path)?);
         }
     }
-    ExitCode::SUCCESS
+    let policy = Arc::new(policy);
+    let advisory = policy.advisory(&root);
+    let config = load_config(&root).map_err(EngineError::Config)?;
+    let rubric = load_rubric(
+        &root,
+        project.rubric.as_deref().or(config.rubric.as_deref()),
+    )
+    .map_err(EngineError::Config)?;
+    let Command::Run(run) = cmd else {
+        return Ok((
+            0,
+            json!({"version":SCHEMA_VERSION,"rules":rubric.rules.iter().map(|r|json!({"id":r.id,"rule_sha":r.rule_sha,"expired_exemptions":r.expired_exemptions(rules::today_utc()).len()})).collect::<Vec<_>>(),"persistent_cache":policy.model_sha256.is_some()||policy.expected_fingerprint.is_some(),"advisory_only":advisory}),
+        ));
+    };
+    if !matches!(run.backend, Backend::Systemone) && run.model.trim().is_empty() {
+        return Err(EngineError::Config("--model is required for chat".into()));
+    }
+    let mut jobs = vec![];
+    let mut outcomes = vec![];
+    // No source leaves the process before all selectors have passed privacy checks.
+    for spec in &rubric.rules {
+        let (pieces, stats) = spec.collect(&root, None).map_err(EngineError::Privacy)?;
+        if stats.blocked != 0 {
+            return Err(EngineError::Privacy(format!(
+                "{}: protected input",
+                spec.id
+            )));
+        }
+        if stats.parse_errors != 0 || pieces.is_empty() && !spec.allow_empty {
+            outcomes.push(Outcome::InsufficientCoverage(spec.id.clone()));
+        }
+        jobs.push((spec, pieces));
+    }
+    if !outcomes.is_empty() {
+        return Err(EngineError::InsufficientCoverage(
+            "missing or unreadable input".into(),
+        ));
+    }
+    let digest = policy.model_sha256.as_deref();
+    let mut cache: Box<dyn truing::Results> = if let Some(path) = cache_path {
+        Box::new(DiskCache::open(path).map_err(EngineError::Cache)?)
+    } else {
+        Box::new(HashMap::new())
+    };
+    let mut model_sha256 = [0; 32];
+    if let Some(sha) = digest {
+        for (i, b) in model_sha256.iter_mut().enumerate() {
+            *b = u8::from_str_radix(&sha[2 * i..2 * i + 2], 16).unwrap();
+        }
+    }
+    let mut findings = vec![];
+    let mut skipped = 0;
+    for (spec, pieces) in jobs {
+        let rule = spec.to_rule();
+        let revision = json!([
+            "binary-v1",
+            format!("{:?}", run.backend),
+            endpoint,
+            policy.expected_fingerprint,
+            run.model,
+            spec.rule_sha
+        ])
+        .to_string();
+        let profile = Profile {
+            model_sha256,
+            revision: &revision,
+        };
+        let severity = match spec.severity {
+            rules::Severity::Advisory => Severity::Advisory,
+            rules::Severity::Block if !advisory => Severity::Blocking,
+            rules::Severity::Block => Severity::Advisory,
+        };
+        for piece in pieces {
+            let slice = Slice::from(piece);
+            if !spec.needs_model(&slice) {
+                skipped += 1;
+                continue;
+            }
+            let exemption = spec
+                .exemption_applies(&slice)
+                .then(|| Exemption::rule_path(&spec.id, &slice.path));
+            let result = evaluate_with_cache(
+                &profile,
+                &rule,
+                &slice,
+                spec.min_confidence,
+                severity,
+                exemption.as_ref(),
+                cache.as_mut(),
+                || run.backend(&endpoint, &policy, &transport),
+            )?;
+            outcomes.push(result.outcome());
+            findings.push(json!({"rule_id":rule.id,"path":slice.path,"line":slice.line,"verdict":result.decision,"disposition":result.disposition,"cached":result.cached}));
+        }
+    }
+    Ok((
+        exit_code(&outcomes),
+        json!({"version":SCHEMA_VERSION,"findings":findings,"skipped":skipped}),
+    ))
+}
+
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+    match account_home().and_then(|home| execute(&cli.command, &home)) {
+        Ok((code, report)) => {
+            println!("{report}");
+            ExitCode::from(code)
+        }
+        Err(error) => {
+            eprintln!("truing: {error:?}");
+            ExitCode::from(error.exit_code())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{thread, time::Duration};
+    use tiny_http::{Response, Server};
+    fn run(home: &Path, root: &Path, extra: &[&str]) -> Result<(u8, Value), EngineError> {
+        let cmd = Cli::parse_from(
+            ["truing", "run", root.to_str().unwrap()]
+                .into_iter()
+                .chain(extra.iter().copied()),
+        );
+        execute(&cmd.command, home)
+    }
+    fn policy(home: &Path, value: Value) {
+        let dir = home.join(".config/truing");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("policy.yaml"), value.to_string()).unwrap();
+    }
+    #[test]
+    fn host_checks_precede_input_and_cache() {
+        let home = tempfile::tempdir().unwrap();
+        let repo = tempfile::tempdir().unwrap();
+        let root = repo.path();
+        let home = home.path();
+        fs::write(root.join("truing.yaml"), "bad config").unwrap();
+        policy(home, json!({"schema_version":1,"deny_roots":[root]}));
+        assert!(matches!(
+            run(home, root, &["--no-state"]),
+            Err(EngineError::Privacy(_))
+        ));
+        policy(
+            home,
+            json!({"schema_version":1,"loopback_only_roots":[root]}),
+        );
+        assert!(
+            matches!(run(home,root,&["--backend","github-models","--model","demo"]),Err(EngineError::Privacy(s)) if s.contains("loopback"))
+        );
+        policy(
+            home,
+            json!({"schema_version":1,"endpoint":"http://127.0.0.1:7777","model_sha256":"b".repeat(64)}),
+        );
+        assert!(
+            matches!(run(home,root,&["--port","8080"]),Err(EngineError::Config(s)) if s.contains("endpoint"))
+        );
+        assert!(
+            matches!(run(home,root,&["--model-sha256",&"a".repeat(64)]),Err(EngineError::Config(s)) if s.contains("digest"))
+        );
+        assert!(!home.join(".cache").exists());
+        policy(
+            home,
+            json!({"schema_version":1,"deny_roots":["../relative"]}),
+        );
+        assert!(Policy::load(home).is_err());
+    }
+
+    #[test]
+    fn fingerprint_checked_on_both_calls_and_advisory_recomputed_on_hits() {
+        let home = tempfile::tempdir().unwrap();
+        let repo = tempfile::tempdir().unwrap();
+        let root = repo.path();
+        let home = home.path();
+        fs::write(root.join("a.md"), "Sample paragraph.").unwrap();
+        fs::write(root.join("rubric.yaml"),"schema_version: 1\nrules:\n  - id: tone\n    selector: {paths: [a.md], extract: whole_file}\n    primitive: noul\n    instructions: Does the paragraph contain an insult?\n    flip: true\n    severity: block\n").unwrap();
+        let server = Server::http("127.0.0.1:0").unwrap();
+        let mut config = json!({"schema_version":1,"expected_fingerprint":"pinned","endpoint":format!("http://{}",server.server_addr())});
+        policy(home, config.clone());
+        let worker = thread::spawn(move || {
+            for fp in ["pinned", "wrong", "pinned", "pinned"] {
+                let request = server
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap()
+                    .unwrap();
+                request.respond(Response::from_string(json!({"system_fingerprint":fp,"answers":{"tone":{"choice":"violation","probability":0.96}}}).to_string())).unwrap();
+            }
+        });
+        assert_eq!(run(home, root, &[]).unwrap_err().exit_code(), 2);
+        assert_eq!(fs::read_dir(home.join(".cache/truing")).unwrap().count(), 0);
+        assert_eq!(run(home, root, &[]).unwrap().0, 1);
+        worker.join().unwrap();
+        config["advisory_only_roots"] = json!([root]);
+        policy(home, config.clone());
+        let (code, report) = run(home, root, &[]).unwrap();
+        assert_eq!(code, 0);
+        assert_eq!(report["findings"][0]["cached"], true);
+        assert_eq!(report["findings"][0]["disposition"], "suggestion");
+        config["deny_roots"] = json!([root]);
+        policy(home, config);
+        assert_eq!(run(home, root, &[]).unwrap_err().exit_code(), 2);
+    }
 }
