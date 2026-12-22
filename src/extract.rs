@@ -85,10 +85,7 @@ fn note_fact_version_at(chars: &[char], index: usize) -> bool {
             break;
         }
     }
-    if pos < chars.len() && chars[pos].is_ascii_alphanumeric() {
-        return false;
-    }
-    true
+    !(pos < chars.len() && chars[pos].is_ascii_alphanumeric())
 }
 
 fn note_fact_hex64_at(chars: &[char], index: usize) -> bool {
@@ -116,10 +113,7 @@ fn note_fact_build_at(chars: &[char], index: usize) -> bool {
     if !(4..=6).contains(&count) {
         return false;
     }
-    if pos < chars.len() && chars[pos].is_ascii_alphanumeric() {
-        return false;
-    }
-    true
+    !(pos < chars.len() && chars[pos].is_ascii_alphanumeric())
 }
 
 fn note_fact_keyword_version_at(chars: &[char], index: usize) -> bool {
@@ -1415,22 +1409,18 @@ impl Extractor for GenericExtractor {
 }
 
 pub(crate) fn is_reparse_or_symlink(path: &Path) -> bool {
-    match fs::symlink_metadata(path) {
-        Ok(metadata) => {
-            if metadata.file_type().is_symlink() {
-                return true;
-            }
-            #[cfg(windows)]
-            {
-                use std::os::windows::fs::MetadataExt;
-                const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
-                if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-                    return true;
-                }
-            }
-            false
-        }
-        Err(_) => false,
+    let Ok(metadata) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+    }
+    #[cfg(not(windows))]
+    {
+        metadata.file_type().is_symlink()
     }
 }
 
