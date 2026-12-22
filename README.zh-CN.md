@@ -1,18 +1,35 @@
 <div align="center">
   <h1>🧭 Truing</h1>
-  <p>改一段话，只重读这一段。</p>
+  <p>用决策模型驱动的语义检查——安静、可缓存、为 CI 而生。</p>
   <p><a href="https://github.com/Hezric/Truing/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/Hezric/Truing/actions/workflows/ci.yml/badge.svg?branch=main"></a>
   <a href="LICENSE"><img alt="MIT" src="https://img.shields.io/badge/license-MIT-blue"></a></p>
   <p><a href="README.md">English</a> · <a href="README.zh-CN.md">简体中文</a></p>
 </div>
 
-Truing 让项目用自己的规则检查文字。比如在文首补一段说明，原有段落的检查结果会跟着移到新的行号。
+Truing 是由决策模型驱动的语义 Lint 基础设施，以单文件 Rust CLI 交付。它专门守住正则与 AST 工具（`ruff`、`eslint`、`clippy`）看不懂的语义与架构红线，同时像传统 linter 一样安静、确定、易于接进 CI。
 
-当前预览版提供 Rust 缓存接口和 CPU 基准测试。命令行暂时只能查看版本和帮助，尚未在 crates.io 发布。
+## 为什么是 Truing
+
+- **决策模型，而非话痨评审机器人。** 单谓词原子规则、翻转选项复核与置信度门槛，只给出干净的通过、违规或待复核判定，不写长篇评语。基准测试面向 [baselabs/elephant-1](https://huggingface.co/baselabs/elephant-1)（`/v1/systemone`）等本地决策模型，后续运行器也将兼容 OpenAI 协议接口、Ollama、`llama-server` 与 GitHub Models。
+- **内容寻址的增量切片缓存。** 在文首补一段说明，其余未改动的切片直接复用既有结论，无需重读。程序会在下载资产或启动模型前先查缓存；全部命中时，零模型启动即可完成检查。
+- **天生交由现有工具链调度。** Truing 不吞并各语言自己的语法与风格检查。仓库根目录直接提供 [`.pre-commit-hooks.yaml`](.pre-commit-hooks.yaml)（`prek` / `pre-commit`）、[`lefthook.yml`](lefthook.yml) 与 GitHub Actions 复合动作 [`action.yml`](action.yml)，以结构化 JSON 输出保持检查结果稳定可复现。
+
+## 当前 `0.1.0` 预览边界
+
+Truing 仍处于 `0.1.0` 早期预览阶段，尚未发布到 crates.io：
+
+- **现在已有：** [`src/lib.rs`](src/lib.rs) 中的 Rust 缓存与重放接口、离线单元测试，以及基于合成文本和 `baselabs/elephant-1`（`Q4_K_M`）的手动 CPU 基准测试。
+- **尚未交付：** `truing run` 评估流程、模型 HTTP 客户端与生成的 JSON Schema。当前预览版 CLI 仅支持 `--version` 与 `--help`，遇到评估请求会直接返回退出码 `2`。请等 `run` 与 Schema 正式交付后再启用钩子与复合动作。
 
 ## 安装
 
-在仓库根目录用稳定版 Rust 执行 `cargo install --path . --locked`。如果已有同名工具，请先用 `cargo run --locked -- --version` 试用。
+使用稳定版 Rust，在仓库根目录执行：
+
+```sh
+cargo install --path . --locked
+```
+
+如果本机已有同名命令 `truing`，请先用 `cargo run --locked -- --version` 试用。
 
 ## 交给智能体
 
@@ -26,4 +43,28 @@ Truing 让项目用自己的规则检查文字。比如在文首补一段说明�
 
 ## 使用
 
-运行 `truing --help` 查看可用命令。运行 `cargo test --locked` 可离线验证已缓存段落的复用行为，首次运行需先下载 Rust 依赖。外部工具的调用方式和退出码见[接口约定](docs/features/contracts.md)。
+在当前 `0.1.0` 预览版中：
+
+```sh
+truing --version
+truing --help
+cargo test --locked
+```
+
+首次下载依赖后，`cargo test --locked` 可离线验证内容寻址复用与错误处理行为。
+
+按规划，外部调度器每次针对一组输入调用：
+
+```sh
+truing run PATH --rubric FILE --format json
+```
+
+标准输出仅用于单个 UTF-8 JSON 对象（`version: 1`，以及包含 `rule_id`、`path`、从 1 开始的 `line`、`verdict` 与 `cached` 的 `findings` 数组）。报告中不保留原文，诊断信息写入标准错误。
+
+| 退出码 | 含义 |
+| --- | --- |
+| `0` | 完整覆盖，无违规 |
+| `1` | 完整覆盖，存在违规 |
+| `2` | 输入无效或评估未完成（丢弃部分结果） |
+
+边界与不变量见[评估约定](docs/features/contracts.md)与[项目宪法](CONSTITUTION.md)。
