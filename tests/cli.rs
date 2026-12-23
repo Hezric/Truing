@@ -210,9 +210,13 @@ fn repository_rules_cover_the_contract_and_keep_linters_external() {
             .map(|r| r.id.as_str())
             .collect::<Vec<_>>(),
         [
+            "readme-human-motivation",
+            "readme-differentiation",
+            "readme-no-spec-dump",
+            "readme-stays-user-facing",
             "local-by-default",
             "cache-before-inference",
-            "external-linters"
+            "external-linters",
         ]
     );
     for rule in rubric.rules {

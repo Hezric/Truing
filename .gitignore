@@ -3,3 +3,4 @@
 /.local-state/
 /dist/
 __pycache__/
+/.config/truing/verdicts.json

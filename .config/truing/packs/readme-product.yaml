@@ -1,0 +1,26 @@
+schema_version: 1
+rules:
+  - id: readme-human-motivation
+    selector:
+      paths: ["README*.md"]
+      extract: whole_file
+    primitive: noul
+    instructions: Does the opening omit the concrete user need that motivated the project before installation or internals?
+    flip: true
+    severity: block
+  - id: readme-differentiation
+    selector:
+      paths: ["README*.md"]
+      extract: whole_file
+    primitive: noul
+    instructions: When comparable alternatives exist, does the README omit a concrete difference from them? Prose is sufficient; a comparison table is not required.
+    flip: true
+    severity: block
+  - id: readme-no-spec-dump
+    selector:
+      paths: ["README*.md"]
+      extract: markdown_sections
+    primitive: noul
+    instructions: Does this user-facing section dump internal specifications rather than provide necessary usage guidance?
+    flip: true
+    severity: block
