@@ -1,24 +1,15 @@
 use serde_json::{Value, json};
-use std::{
-    fs,
-    process::{Command, Output},
-    time::Duration,
-};
+use std::{fs, process::Command, time::Duration};
 use tempfile::TempDir;
 use tiny_http::{Response, Server};
 
-#[path = "../src/main.rs"]
+#[path = "../../src/main.rs"]
 #[allow(dead_code)]
 mod app;
 
-#[test]
-fn isolated_cli_child() {
-    let Ok(args) = std::env::var("TRUING_TEST_ARGS") else {
-        return;
-    };
-    let args: Vec<String> = serde_json::from_str(&args).unwrap();
-    let home = std::env::var_os("TRUING_TEST_HOME").unwrap().into();
-    std::process::exit(app::run_test_cli(home, args).into());
+struct CliOutput {
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
 }
 
 const RULE: &str = r#"schema_version: 1
@@ -39,26 +30,20 @@ fn repo() -> TempDir {
     fs::write(dir.join("rubric.yaml"), RULE).unwrap();
     root
 }
-fn cli(root: &TempDir, args: &[&str], code: i32) -> Output {
+fn cli(root: &TempDir, args: &[&str], code: u8) -> CliOutput {
     let home = root.path().join(".test-home");
     fs::create_dir_all(&home).unwrap();
-    let args = std::iter::once("truing")
-        .chain(args.iter().copied())
-        .collect::<Vec<_>>();
-    let mut output = Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", "isolated_cli_child", "--quiet", "--nocapture"])
-        .env("TRUING_TEST_ARGS", serde_json::to_string(&args).unwrap())
-        .env("TRUING_TEST_HOME", &home)
-        .current_dir(root.path())
-        .output()
-        .unwrap();
-    let prefix = b"\nrunning 1 test\n";
-    assert!(output.stdout.starts_with(prefix), "{output:?}");
-    output.stdout.drain(..prefix.len());
-    assert_eq!(output.status.code(), Some(code), "{output:?}");
-    output
+    let (actual, stdout, stderr) = app::run_test_cli(&home, root.path(), args);
+    assert_eq!(
+        actual,
+        code,
+        "stdout={}, stderr={}",
+        String::from_utf8_lossy(&stdout),
+        String::from_utf8_lossy(&stderr)
+    );
+    CliOutput { stdout, stderr }
 }
-fn report(output: Output) -> Value {
+fn report(output: CliOutput) -> Value {
     serde_json::from_slice(&output.stdout).unwrap()
 }
 #[test]
@@ -66,9 +51,25 @@ fn commands_and_closed_config() {
     let root = repo();
     let version = Command::new(env!("CARGO_BIN_EXE_truing"))
         .arg("--version")
-        .output()
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
         .unwrap();
+    let bad_flag = Command::new(env!("CARGO_BIN_EXE_truing"))
+        .args(["run", "--linter", "clippy"])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let version = version.wait_with_output().unwrap();
     assert!(version.status.success());
+    assert!(
+        String::from_utf8(version.stdout)
+            .unwrap()
+            .contains(env!("CARGO_PKG_VERSION"))
+    );
+    let bad_flag = bad_flag.wait_with_output().unwrap();
+    assert_eq!(bad_flag.status.code(), Some(2));
     assert!(
         String::from_utf8(cli(&root, &["--version"], 0).stdout)
             .unwrap()
@@ -147,12 +148,19 @@ fn preflight_before_inference_and_cross_process_reuse() {
                 ))
                 .unwrap();
         }
+        // Changing min_confidence invalidates the cache and triggers a fresh request.
+        let request = server
+            .recv_timeout(Duration::from_secs(8))
+            .unwrap()
+            .unwrap();
+        request
+            .respond(Response::from_string("").with_status_code(503))
+            .unwrap();
     });
     let initial = report(cli(&root, &args, 0));
     assert_eq!(initial["findings"][0]["cached"], false);
     fs::write(&doc, "New paragraph.\n\nOriginal paragraph.").unwrap();
     let edited = report(cli(&root, &args, 1));
-    worker.join().unwrap();
     assert_eq!(edited["findings"][1]["line"], 3);
     assert_eq!(edited["findings"][1]["cached"], true);
     assert!(!edited.to_string().contains("paragraph"));
@@ -180,6 +188,7 @@ fn preflight_before_inference_and_cross_process_reuse() {
     )
     .unwrap();
     cli(&root, &args, 3);
+    worker.join().unwrap();
 }
 
 #[test]
@@ -267,10 +276,13 @@ fn repository_rules_cover_the_contract_and_keep_linters_external() {
 fn unavailable_backend_returns_three_without_a_partial_report() {
     let repo = repo();
     fs::write(repo.path().join("a.md"), "Synthetic input.").unwrap();
-    let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = socket.local_addr().unwrap().port().to_string();
-    drop(socket);
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port().to_string();
+    let rejector = std::thread::spawn(move || {
+        let _ = listener.accept();
+    });
     let output = cli(&repo, &["run", "--no-state", "--port", &port], 3);
+    rejector.join().unwrap();
     assert!(output.stdout.is_empty());
     assert!(!output.stderr.is_empty());
 }

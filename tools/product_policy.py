@@ -4,11 +4,9 @@
 # ///
 """Run from the product root. Successful --release writes only the publishable body."""
 
-import argparse
-import json
 import os
 import re
-import subprocess
+import struct
 import sys
 from html.parser import HTMLParser
 from pathlib import Path
@@ -21,6 +19,9 @@ def require(ok, rule, detail):
 
 
 def github(path):
+    import json
+    import subprocess
+
     return json.loads(subprocess.check_output(
         ["gh", "api", f"repos/{os.environ['GITHUB_REPOSITORY']}/{path}"]
     ))
@@ -139,6 +140,73 @@ def parse(path):
     return text, Links(visible)
 
 
+def _local_state_ignored(root):
+    gitignore = root / ".gitignore"
+    if gitignore.is_file():
+        matched = False
+        for raw in gitignore.read_text(encoding="utf8", errors="ignore").splitlines():
+            line = raw.strip()
+            if not line or line.startswith("#"):
+                continue
+            if line in {".local-state", ".local-state/", "/.local-state", "/.local-state/"}:
+                matched = True
+            elif line.startswith("!") and ".local-state" in line:
+                matched = False
+        if matched:
+            return True
+    import subprocess
+
+    return (
+        subprocess.run(["git", "check-ignore", "-q", ".local-state/probe"], cwd=root).returncode
+        == 0
+    )
+
+
+def _git_tracked_files(root):
+    index = root / ".git" / "index"
+    if index.is_file():
+        try:
+            data = index.read_bytes()
+            sig, ver, count = struct.unpack_from(">4sII", data, 0)
+            if sig == b"DIRC" and ver in (2, 3):
+                pos = 12
+                paths = []
+                for _ in range(count):
+                    flags = struct.unpack_from(">H", data, pos + 60)[0]
+                    name_start = pos + 64 if (ver >= 3 and (flags & 0x4000)) else pos + 62
+                    name_len = flags & 0x0FFF
+                    name_end = (
+                        name_start + name_len
+                        if name_len < 0x0FFF
+                        else data.index(b"\x00", name_start)
+                    )
+                    paths.append(data[name_start:name_end].decode("utf8"))
+                    pos += (name_end - pos + 8) & ~7
+                # Fall back to git if split-index extension ("link") is present.
+                limit = len(data) - 20
+                split = False
+                while pos + 8 <= limit:
+                    ext = data[pos : pos + 4]
+                    size = struct.unpack_from(">I", data, pos + 4)[0]
+                    if ext == b"link":
+                        split = True
+                        break
+                    pos += 8 + size
+                if not split:
+                    return paths
+        except (OSError, ValueError, struct.error, UnicodeDecodeError):
+            pass
+    import subprocess
+
+    return [
+        name
+        for name in subprocess.check_output(["git", "ls-files", "-z"], cwd=root)
+        .decode("utf8")
+        .split("\0")
+        if name
+    ]
+
+
 def documents(root, package, private):
     root = root.resolve()
     pair = "readme-bilingual-pair"
@@ -147,14 +215,17 @@ def documents(root, package, private):
     privacy = "readme-hygiene-and-privacy"
     readmes = [root / "README.md", root / "README.zh-CN.md"]
     require(all(p.is_file() for p in readmes), offline if package else pair, root)
+    tracked_files = None
     if not package:
         dependabot(root / ".github/dependabot.yml")
+        tracked_files = _git_tracked_files(root)
         if not private:
-            ignored = subprocess.run(
-                ["git", "check-ignore", "-q", ".local-state/probe"]
+            ignored = _local_state_ignored(root)
+            tracked_local = any(
+                name == ".local-state" or name.startswith(".local-state/")
+                for name in tracked_files
             )
-            tracked = subprocess.check_output(["git", "ls-files", ".local-state/"])
-            require(ignored.returncode == 0 and not tracked, privacy, ".local-state/")
+            require(ignored and not tracked_local, privacy, ".local-state/")
     docs = {p: parse(p) for p in readmes}
     for i, p in enumerate(readmes):
         text, links = docs[p]
@@ -206,12 +277,8 @@ def documents(root, package, private):
             )
     paths = list(readmes)
     if not package:
-        tracked = (
-            subprocess.check_output(["git", "ls-files", "-z", "*.md"])
-            .decode()
-            .split("\0")
-        )
-        paths += [root / name for name in tracked if name and root / name not in docs]
+        tracked = [name for name in tracked_files if name.endswith(".md")]
+        paths += [root / name for name in tracked if root / name not in docs]
         if (root / "AGENTS.md").exists() and root / "AGENTS.md" not in paths:
             paths.append(root / "AGENTS.md")
     screenshots = {p: set() for p in readmes}
@@ -293,20 +360,25 @@ def notes(version):
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser()
-    mode = parser.add_mutually_exclusive_group()
-    mode.add_argument("--message")
-    mode.add_argument("--pr", action="store_true")
-    mode.add_argument("--release")
-    mode.add_argument("--package", type=Path)
-    parser.add_argument("--private", action="store_true")
-    args = parser.parse_args()
-    if args.message is not None:
-        message(args.message)
-    elif args.pr:
-        message(os.environ["PR_TITLE"] + "\n\n" + os.environ["PR_BODY"], True,
-                os.getenv("PR_HEAD"), os.getenv("PR_LOGIN"))
-    elif args.release:
-        notes(args.release)
+    if len(sys.argv) == 1:
+        documents(Path.cwd(), False, False)
     else:
-        documents(args.package or Path.cwd(), bool(args.package), args.private)
+        import argparse
+
+        parser = argparse.ArgumentParser()
+        mode = parser.add_mutually_exclusive_group()
+        mode.add_argument("--message")
+        mode.add_argument("--pr", action="store_true")
+        mode.add_argument("--release")
+        mode.add_argument("--package", type=Path)
+        parser.add_argument("--private", action="store_true")
+        args = parser.parse_args()
+        if args.message is not None:
+            message(args.message)
+        elif args.pr:
+            message(os.environ["PR_TITLE"] + "\n\n" + os.environ["PR_BODY"], True,
+                    os.getenv("PR_HEAD"), os.getenv("PR_LOGIN"))
+        elif args.release:
+            notes(args.release)
+        else:
+            documents(args.package or Path.cwd(), bool(args.package), args.private)
