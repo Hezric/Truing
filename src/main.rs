@@ -270,18 +270,27 @@ fn execute(cmd: &Command, home: &Path) -> Result<(u8, Value), EngineError> {
     ))
 }
 
-fn main() -> ExitCode {
-    let cli = Cli::parse();
-    match account_home().and_then(|home| execute(&cli.command, &home)) {
+fn run_cli(cli: Cli, home: Result<PathBuf, EngineError>) -> u8 {
+    match home.and_then(|home| execute(&cli.command, &home)) {
         Ok((code, report)) => {
             println!("{report}");
-            ExitCode::from(code)
+            code
         }
         Err(error) => {
             eprintln!("truing: {error:?}");
-            ExitCode::from(error.exit_code())
+            error.exit_code()
         }
     }
+}
+
+fn main() -> ExitCode {
+    ExitCode::from(run_cli(Cli::parse(), account_home()))
+}
+
+#[cfg(test)]
+#[allow(dead_code)]
+pub(crate) fn run_test_cli(home: PathBuf, args: Vec<String>) -> u8 {
+    run_cli(Cli::parse_from(args), Ok(home))
 }
 
 #[cfg(test)]

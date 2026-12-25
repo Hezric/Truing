@@ -1,4 +1,4 @@
-<!-- hezric-kit: rev=4 -->
+<!-- hezric-kit: rev=5 -->
 # Scope
 
 Truing is a public Rust product for local semantic checks.

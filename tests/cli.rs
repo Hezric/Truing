@@ -7,6 +7,20 @@ use std::{
 use tempfile::TempDir;
 use tiny_http::{Response, Server};
 
+#[path = "../src/main.rs"]
+#[allow(dead_code)]
+mod app;
+
+#[test]
+fn isolated_cli_child() {
+    let Ok(args) = std::env::var("TRUING_TEST_ARGS") else {
+        return;
+    };
+    let args: Vec<String> = serde_json::from_str(&args).unwrap();
+    let home = std::env::var_os("TRUING_TEST_HOME").unwrap().into();
+    std::process::exit(app::run_test_cli(home, args).into());
+}
+
 const RULE: &str = r#"schema_version: 1
 rules:
   - id: tone
@@ -26,11 +40,21 @@ fn repo() -> TempDir {
     root
 }
 fn cli(root: &TempDir, args: &[&str], code: i32) -> Output {
-    let output = Command::new(env!("CARGO_BIN_EXE_truing"))
-        .args(args)
+    let home = root.path().join(".test-home");
+    fs::create_dir_all(&home).unwrap();
+    let args = std::iter::once("truing")
+        .chain(args.iter().copied())
+        .collect::<Vec<_>>();
+    let mut output = Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "isolated_cli_child", "--quiet", "--nocapture"])
+        .env("TRUING_TEST_ARGS", serde_json::to_string(&args).unwrap())
+        .env("TRUING_TEST_HOME", &home)
         .current_dir(root.path())
         .output()
         .unwrap();
+    let prefix = b"\nrunning 1 test\n";
+    assert!(output.stdout.starts_with(prefix), "{output:?}");
+    output.stdout.drain(..prefix.len());
     assert_eq!(output.status.code(), Some(code), "{output:?}");
     output
 }
@@ -40,6 +64,11 @@ fn report(output: Output) -> Value {
 #[test]
 fn commands_and_closed_config() {
     let root = repo();
+    let version = Command::new(env!("CARGO_BIN_EXE_truing"))
+        .arg("--version")
+        .output()
+        .unwrap();
+    assert!(version.status.success());
     assert!(
         String::from_utf8(cli(&root, &["--version"], 0).stdout)
             .unwrap()
