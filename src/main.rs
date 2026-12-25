@@ -120,11 +120,11 @@ impl Run {
         Ok(DecisionBackend::new(config, transport.clone())?.with_policy(Arc::clone(policy)))
     }
 }
-fn execute(cmd: &Command, home: &Path) -> Result<(u8, Value), EngineError> {
+fn execute(cmd: &Command, home: &Path, cwd: &Path) -> Result<(u8, Value), EngineError> {
     let mut policy = Policy::load(home)?;
     let project = match cmd {
         Command::Eval { gold } => {
-            let root = safe_root(std::path::Path::new(".")).map_err(EngineError::Privacy)?;
+            let root = safe_root(cwd).map_err(EngineError::Privacy)?;
             policy.check_path(&root)?;
             let path = resolve_repo_file(&root, gold).map_err(EngineError::Privacy)?;
             let data = fs::read(path).map_err(|e| EngineError::Config(e.to_string()))?;
@@ -139,7 +139,12 @@ fn execute(cmd: &Command, home: &Path) -> Result<(u8, Value), EngineError> {
         Command::Validate(p) | Command::Status(p) => p,
         Command::Run(run) => &run.project,
     };
-    let root = safe_root(&project.path).map_err(EngineError::Privacy)?;
+    let project_path = if project.path.is_absolute() {
+        project.path.clone()
+    } else {
+        cwd.join(&project.path)
+    };
+    let root = safe_root(&project_path).map_err(EngineError::Privacy)?;
     policy.check_path(&root)?;
     let mut endpoint = String::new();
     let mut transport = UreqTransport::default();
@@ -162,10 +167,11 @@ fn execute(cmd: &Command, home: &Path) -> Result<(u8, Value), EngineError> {
         policy.check_digest(run.model_sha256.as_deref())?;
         if !run.no_state && (policy.model_sha256.is_some() || policy.expected_fingerprint.is_some())
         {
-            let path = run
-                .cache_dir
-                .clone()
-                .unwrap_or_else(|| home.join(".cache/truing"));
+            let path = match &run.cache_dir {
+                Some(dir) if dir.is_absolute() => dir.clone(),
+                Some(dir) => cwd.join(dir),
+                None => home.join(".cache/truing"),
+            };
             cache_path = Some(policy.cache_path(&path)?);
         }
     }
@@ -270,8 +276,8 @@ fn execute(cmd: &Command, home: &Path) -> Result<(u8, Value), EngineError> {
     ))
 }
 
-fn run_cli(cli: Cli, home: Result<PathBuf, EngineError>) -> u8 {
-    match home.and_then(|home| execute(&cli.command, &home)) {
+fn run_cli(cli: Cli, home: Result<PathBuf, EngineError>, cwd: &Path) -> u8 {
+    match home.and_then(|home| execute(&cli.command, &home, cwd)) {
         Ok((code, report)) => {
             println!("{report}");
             code
@@ -284,13 +290,33 @@ fn run_cli(cli: Cli, home: Result<PathBuf, EngineError>) -> u8 {
 }
 
 fn main() -> ExitCode {
-    ExitCode::from(run_cli(Cli::parse(), account_home()))
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    ExitCode::from(run_cli(Cli::parse(), account_home(), &cwd))
 }
 
 #[cfg(test)]
 #[allow(dead_code)]
-pub(crate) fn run_test_cli(home: PathBuf, args: Vec<String>) -> u8 {
-    run_cli(Cli::parse_from(args), Ok(home))
+pub(crate) fn run_test_cli(home: &Path, cwd: &Path, args: &[&str]) -> (u8, Vec<u8>, Vec<u8>) {
+    let argv = std::iter::once("truing").chain(args.iter().copied());
+    match Cli::try_parse_from(argv) {
+        Ok(cli) => match execute(&cli.command, home, cwd) {
+            Ok((code, report)) => (code, format!("{report}\n").into_bytes(), Vec::new()),
+            Err(error) => (
+                error.exit_code(),
+                Vec::new(),
+                format!("truing: {error:?}\n").into_bytes(),
+            ),
+        },
+        Err(err) => {
+            let code = u8::try_from(err.exit_code()).unwrap_or(2);
+            let rendered = err.to_string().into_bytes();
+            if err.use_stderr() {
+                (code, Vec::new(), rendered)
+            } else {
+                (code, rendered, Vec::new())
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -304,7 +330,7 @@ mod tests {
                 .into_iter()
                 .chain(extra.iter().copied()),
         );
-        execute(&cmd.command, home)
+        execute(&cmd.command, home, root)
     }
     fn policy(home: &Path, value: Value) {
         let dir = home.join(".config/truing");

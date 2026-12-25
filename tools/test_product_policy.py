@@ -52,6 +52,23 @@ class BotPolicy(TestCase):
             ):
                 self.assertEqual(policy.verified_update("chore(deps-dev): bump a", sha, False, None), allowed)
 
+    def test_git_fast_paths(self):
+        import pathlib
+        import tempfile
+
+        root = pathlib.Path(__file__).resolve().parent.parent
+        self.assertTrue(policy._local_state_ignored(root))
+        tracked = policy._git_tracked_files(root)
+        self.assertIn("README.md", tracked)
+        self.assertIn("README.zh-CN.md", tracked)
+        self.assertFalse(any(p.startswith(".local-state/") for p in tracked))
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = pathlib.Path(tmp)
+            (tmp_path / ".gitignore").write_text("/.local-state/\n", encoding="utf8")
+            self.assertTrue(policy._local_state_ignored(tmp_path))
+            with patch("subprocess.check_output", return_value=b"a.md\x00b.md\x00"):
+                self.assertEqual(policy._git_tracked_files(tmp_path), ["a.md", "b.md"])
+
 
 if __name__ == "__main__":
     main()
