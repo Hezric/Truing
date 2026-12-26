@@ -264,11 +264,16 @@ pub fn denylist_reason(path: &str) -> Option<&'static str> {
     if raw.starts_with("//") {
         return Some("denylisted_nas_share");
     }
+    let mut inventory = false;
     for part in raw
         .split('/')
         .filter(|part| !part.is_empty() && *part != ".")
     {
         let low = part.to_ascii_lowercase();
+        if inventory && low == "access" {
+            return Some("protected_access");
+        }
+        inventory = low == "inventory";
         if low == ".git" {
             return Some("denylisted_git");
         }
@@ -1483,7 +1488,10 @@ fn walk_selected(
             .replace('\\', "/");
         let low_name = name.to_ascii_lowercase();
         // Prune protected directories before opening them.
-        if low_name == ".git" || is_onedrive_directory_name(&low_name) {
+        if low_name == ".git"
+            || is_onedrive_directory_name(&low_name)
+            || denylist_reason(&deny_display(&path)) == Some("protected_access")
+        {
             if patterns.iter().any(|pattern| {
                 pattern
                     .first()

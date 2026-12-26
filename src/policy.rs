@@ -25,8 +25,6 @@ pub struct Policy {
     deny_roots: Vec<PathBuf>,
     #[serde(default)]
     loopback_only_roots: Vec<PathBuf>,
-    #[serde(default)]
-    advisory_only_roots: Vec<PathBuf>,
 }
 
 // Resolve the account independently of HOME, USERPROFILE and project-controlled overrides.
@@ -124,7 +122,6 @@ impl Policy {
             .deny_roots
             .iter_mut()
             .chain(&mut policy.loopback_only_roots)
-            .chain(&mut policy.advisory_only_roots)
         {
             *path = resolve(path)?;
         }
@@ -140,9 +137,6 @@ impl Policy {
         let path = resolve(&std::path::absolute(path).map_err(|_| invalid())?)?;
         self.check_path(&path)?;
         Ok(path)
-    }
-    pub fn advisory(&self, root: &Path) -> bool {
-        overlaps(&self.advisory_only_roots, root)
     }
     pub fn check_endpoint(&self, root: &Path, endpoint: &str) -> Result<(), EngineError> {
         self.check_path(root)?;

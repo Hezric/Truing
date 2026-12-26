@@ -5,7 +5,7 @@ use std::{path::Path, sync::Arc};
 use truing::policy::{Policy, account_home};
 use truing::{
     Profile, Slice,
-    cache::{DiskCache, Exemption, Severity},
+    cache::{DiskCache, Exemption},
     engine::*,
     extract::{resolve_repo_file, safe_root},
     rules::{self, SCHEMA_VERSION, load_config, load_rubric},
@@ -176,7 +176,6 @@ fn execute(cmd: &Command, home: &Path, cwd: &Path) -> Result<(u8, Value), Engine
         }
     }
     let policy = Arc::new(policy);
-    let advisory = policy.advisory(&root);
     let config = load_config(&root).map_err(EngineError::Config)?;
     let rubric = load_rubric(
         &root,
@@ -186,7 +185,7 @@ fn execute(cmd: &Command, home: &Path, cwd: &Path) -> Result<(u8, Value), Engine
     let Command::Run(run) = cmd else {
         return Ok((
             0,
-            json!({"version":SCHEMA_VERSION,"rules":rubric.rules.iter().map(|r|json!({"id":r.id,"rule_sha":r.rule_sha,"expired_exemptions":r.expired_exemptions(rules::today_utc()).len()})).collect::<Vec<_>>(),"persistent_cache":policy.model_sha256.is_some()||policy.expected_fingerprint.is_some(),"advisory_only":advisory}),
+            json!({"version":SCHEMA_VERSION,"rules":rubric.rules.iter().map(|r|json!({"id":r.id,"rule_sha":r.rule_sha,"expired_exemptions":r.expired_exemptions(rules::today_utc()).len()})).collect::<Vec<_>>(),"persistent_cache":policy.model_sha256.is_some()||policy.expected_fingerprint.is_some()}),
         ));
     };
     if !matches!(run.backend, Backend::Systemone) && run.model.trim().is_empty() {
@@ -242,11 +241,6 @@ fn execute(cmd: &Command, home: &Path, cwd: &Path) -> Result<(u8, Value), Engine
             model_sha256,
             revision: &revision,
         };
-        let severity = match spec.severity {
-            rules::Severity::Advisory => Severity::Advisory,
-            rules::Severity::Block if !advisory => Severity::Blocking,
-            rules::Severity::Block => Severity::Advisory,
-        };
         for piece in pieces {
             let slice = Slice::from(piece);
             if !spec.needs_model(&slice) {
@@ -261,7 +255,6 @@ fn execute(cmd: &Command, home: &Path, cwd: &Path) -> Result<(u8, Value), Engine
                 &rule,
                 &slice,
                 spec.min_confidence,
-                severity,
                 exemption.as_ref(),
                 cache.as_mut(),
                 || run.backend(&endpoint, &policy, &transport),
@@ -375,13 +368,13 @@ mod tests {
     }
 
     #[test]
-    fn fingerprint_checked_on_both_calls_and_advisory_recomputed_on_hits() {
+    fn fingerprint_checked_on_both_calls_and_violation_blocks_on_hits() {
         let home = tempfile::tempdir().unwrap();
         let repo = tempfile::tempdir().unwrap();
         let root = repo.path();
         let home = home.path();
         fs::write(root.join("a.md"), "Sample paragraph.").unwrap();
-        fs::write(root.join("rubric.yaml"),"schema_version: 1\nrules:\n  - id: tone\n    selector: {paths: [a.md], extract: whole_file}\n    primitive: noul\n    instructions: Does the paragraph contain an insult?\n    flip: true\n    severity: block\n").unwrap();
+        fs::write(root.join("rubric.yaml"),"schema_version: 1\nrules:\n  - id: tone\n    selector: {paths: [a.md], extract: whole_file}\n    primitive: noul\n    instructions: Does the paragraph contain an insult?\n    flip: true\n").unwrap();
         let server = Server::http("127.0.0.1:0").unwrap();
         let mut config = json!({"schema_version":1,"expected_fingerprint":"pinned","endpoint":format!("http://{}",server.server_addr())});
         policy(home, config.clone());
@@ -398,12 +391,15 @@ mod tests {
         assert_eq!(fs::read_dir(home.join(".cache/truing")).unwrap().count(), 0);
         assert_eq!(run(home, root, &[]).unwrap().0, 1);
         worker.join().unwrap();
-        config["advisory_only_roots"] = json!([root]);
-        policy(home, config.clone());
         let (code, report) = run(home, root, &[]).unwrap();
-        assert_eq!(code, 0);
+        assert_eq!(code, 1);
         assert_eq!(report["findings"][0]["cached"], true);
-        assert_eq!(report["findings"][0]["disposition"], "suggestion");
+        assert_eq!(report["findings"][0]["disposition"], "blocking");
+        policy(
+            home,
+            json!({"schema_version":1,"advisory_only_roots":[root]}),
+        );
+        assert_eq!(run(home, root, &[]).unwrap_err().exit_code(), 2);
         config["deny_roots"] = json!([root]);
         policy(home, config);
         assert_eq!(run(home, root, &[]).unwrap_err().exit_code(), 2);

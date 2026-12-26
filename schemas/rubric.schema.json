@@ -51,9 +51,6 @@
         "primitive": {
           "$ref": "#/$defs/Primitive"
         },
-        "severity": {
-          "$ref": "#/$defs/Severity"
-        },
         "instructions": {
           "type": "string",
           "minLength": 1
@@ -127,7 +124,6 @@
         "id",
         "selector",
         "primitive",
-        "severity",
         "instructions",
         "flip"
       ]
@@ -169,13 +165,6 @@
         "noul",
         "choice",
         "score"
-      ]
-    },
-    "Severity": {
-      "type": "string",
-      "enum": [
-        "advisory",
-        "block"
       ]
     },
     "Options": {

@@ -6,7 +6,7 @@ The manual CPU benchmark measures this same store over pre-sliced synthetic text
 
 ## Local inputs
 
-The [rubric](../../schemas/rubric.schema.json) defaults to `rubric.yaml`. The optional [`truing.yaml`](../../schemas/config.schema.json) may name a different repository-relative `rubric`. An explicit `--rubric` wins. Selectors and choice sources resolve from the project root. Quote glob patterns. Each rule evaluates one predicate. Use English instructions and quote short literal terms. The CLI checks cross-field constraints, date limits, repository boundaries and predicate complexity beyond the structural schemas.
+The [rubric](../../schemas/rubric.schema.json) defaults to `rubric.yaml`. The optional [`truing.yaml`](../../schemas/config.schema.json) may name a different repository-relative `rubric`. An explicit `--rubric` wins. Selectors and choice sources resolve from the project root. Quote glob patterns. Every rule blocks on an unexempted violation. Each rule evaluates one predicate. Use English instructions and quote short literal terms. The CLI checks cross-field constraints, date limits, repository boundaries and predicate complexity beyond the structural schemas.
 
 The binary decision prompt incorporates the primitive, instructions, criteria and violation labels. A `noul` question asks directly about a violation. For `choice`, supply at least two named criteria and identify the violating labels in `violation_options`. For `score`, describe the violating score in the instructions. The output remains binary. A `note_fact` prefilter skips recognizable factual notes before inference. A missing selection requires `allow_empty: true`.
 
@@ -22,7 +22,7 @@ endpoint: http://127.0.0.1:8080
 expected_fingerprint: example-revision
 ```
 
-Use absolute directory paths for `deny_roots`, `loopback_only_roots` and `advisory_only_roots`. The CLI resolves directory links and applies each restriction to the entire requested tree if it overlaps a protected directory, including when invoked from a parent. Denials precede repository reads. Advisory mode turns blocking violations into suggestions, including cache hits. Configuration, privacy and coverage errors still fail.
+Use absolute directory paths for `deny_roots` and `loopback_only_roots`. The CLI resolves directory links and applies each restriction to the entire requested tree if it overlaps a protected directory, including when invoked from a parent. Denials precede repository reads. The extractor always prunes `inventory/access/` at any depth during wildcard walks. Explicit selection, repository roots and file references inside that subtree are rejected, including resolved links, base rubrics and choice sources. Sibling paths remain available.
 
 The default `systemone` protocol uses `/v1/systemone`. Chat protocols require `--model NAME`. Select `--backend openai` for `/v1/chat/completions` or `--backend ollama` for `/api/chat`. Ollama defaults to port 11434, the others to 8080. A host endpoint pins the base URL and a conflicting `--port` fails. The `github-models` adapter targets `https://models.github.ai/inference/chat/completions`. Redirects and environment proxies are disabled.
 
@@ -32,7 +32,7 @@ The CLI does not download model assets. The CPU benchmark verifies SHA-256 befor
 
 ## Decisions and caching
 
-A primary pass takes one call. A suspected violation needs a second call with reversed choices. Only matching native violations with both chosen probabilities at or above the rule threshold are confirmed. All other suspected violations need review. The cache stores confirmed verdicts only. Severity and time-limited exemptions are applied again on replay. An exemption binds the repository path, exact slice digest and rule digest, with a reason and creation or expiry date. Creation alone gives 30 days, with a maximum lifetime of 90 days.
+A primary pass takes one call. A suspected violation needs a second call with reversed choices. Only matching native violations with both chosen probabilities at or above the rule threshold are confirmed. All other suspected violations need review. The cache stores confirmed verdicts only. Time-limited exemptions are applied again on replay. An exemption binds the repository path, exact slice digest and rule digest, with a reason and creation or expiry date. Creation alone gives 30 days, with a maximum lifetime of 90 days.
 
 Pin `expected_fingerprint` or a lowercase 64-digit hexadecimal `model_sha256` in host policy to enable persistent caching under `~/.cache/truing`. Every uncached response must include matching top-level `system_fingerprint` and/or `model_sha256` fields for all configured pins. This checks what the server reports. It cannot independently attest to the loaded weights. A server without identity metadata can run without pins and use in-memory caching. A stricter `--model-sha256` is allowed. `--no-state` disables disk caching while retaining identity checks. The `--cache-dir DIR` override is unavailable with host-pinned identity.
 
@@ -40,7 +40,7 @@ Pin `expected_fingerprint` or a lowercase 64-digit hexadecimal `model_sha256` in
 
 Install the CLI on PATH and provide a local server for cache misses. The pre-commit hook, Lefthook command and composite action each invoke `truing run . --format json` once per workspace. Language linters run separately.
 
-A complete run emits a UTF-8 JSON object with integer `version` 1, `skipped` and `findings`. Each finding has `rule_id`, `path`, one-based `line`, `verdict` (pass, violation, needs_review), `disposition` and boolean `cached`. Diagnostics go to stderr. Exit priority is 2 (configuration or privacy), 3 (unavailable or incomplete), 1 (blocking), then 0. Discard results on 2 or 3.
+A complete run emits a UTF-8 JSON object with integer `version` 1, `skipped` and `findings`. Each finding has `rule_id`, `path`, one-based `line`, `verdict` (pass, violation, needs_review), `disposition` and boolean `cached`. Diagnostics go to stderr. Exit priority is 2 (configuration or privacy), 3 (review required, unavailable or incomplete), 1 (blocking), then 0. A completed run with pending reviews emits findings and exits 3. Errors emit diagnostics without a report.
 
 For offline calibration, run `truing eval gold.json` on an array of recorded decisions. The optional probability is the native probability of violation. Omit it for chat. Accuracy excludes reviews, coverage counts confirmed decisions, and Brier score uses only supplied probabilities.
 

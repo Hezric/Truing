@@ -65,7 +65,6 @@ rules:
     primitive: noul
     instructions: Does this text insult the reader?
     flip: true
-    severity: block
 ```
 
 先在本机启动支持 `/v1/systemone` 的模型服务，默认使用 IPv4 回环地址的 8080 端口。Truing 不会自动下载模型或启动服务。`validate` 和 `status` 可离线运行。
@@ -83,13 +82,13 @@ truing run --help
 
 要跨进程复用结果，请在[宿主策略](schemas/policy.schema.json)中固定模型标识。服务端每次响应都必须返回匹配的标识。未固定时只在本次运行中复用结果。文件位置与字段见[宿主设置](docs/features/contracts.md#host-policy)。
 
-`run` 成功完成时向标准输出写入一个 JSON 对象，不包含源文。诊断信息写入标准错误。聊天协议没有校准过的概率，疑似违规会标为 `needs_review`，不会拦截提交。
+`run` 成功完成时向标准输出写入一个 JSON 对象，不包含源文。诊断信息写入标准错误。聊天协议没有校准过的概率，疑似违规会标为 `needs_review`，复核完成前会阻止提交。
 
 | 退出码 | 含义 |
 | --- | --- |
-| `0` | 无阻断项，可能有建议或待复核项 |
+| `0` | 全部通过或已豁免 |
 | `1` | 存在未豁免的阻断违规 |
 | `2` | 配置、输入或隐私检查未通过 |
-| `3` | 后端或缓存不可用，或检查覆盖不足 |
+| `3` | 需要复核、检查覆盖不足，或后端或缓存不可用 |
 
 用 `truing eval gold.json` 离线计算金样指标。样例、接口和钩子说明见[评估约定](docs/features/contracts.md)。

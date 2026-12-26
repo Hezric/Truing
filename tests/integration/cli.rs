@@ -21,7 +21,6 @@ rules:
     primitive: noul
     instructions: Does this text insult the reader?
     flip: true
-    severity: block
 "#;
 
 fn repo() -> TempDir {
@@ -46,6 +45,26 @@ fn cli(root: &TempDir, args: &[&str], code: u8) -> CliOutput {
 fn report(output: CliOutput) -> Value {
     serde_json::from_slice(&output.stdout).unwrap()
 }
+#[test]
+fn protected_selectors_fail_before_inference() {
+    let root = repo();
+    let access = root.path().join("inventory/access");
+    fs::create_dir_all(&access).unwrap();
+    fs::write(access.join("private.md"), "Private.").unwrap();
+    fs::write(access.join("base.yaml"), RULE).unwrap();
+    cli(
+        &root,
+        &["validate", "--rubric", "inventory/access/base.yaml"],
+        2,
+    );
+    fs::write(
+        root.path().join("rubric.yaml"),
+        RULE.replace("*.md", "inventory/access/*.md"),
+    )
+    .unwrap();
+    cli(&root, &["run", "--no-state"], 2);
+}
+
 #[test]
 fn commands_and_closed_config() {
     let root = repo();
@@ -173,15 +192,10 @@ fn preflight_before_inference_and_cross_process_reuse() {
             .all(|f| f["cached"] == true)
     );
     let rubric = root.path().join("rubric.yaml");
-    fs::write(
-        &rubric,
-        RULE.replace("severity: block", "severity: advisory"),
-    )
-    .unwrap();
-    assert_eq!(
-        report(cli(&root, &args, 0))["findings"][0]["disposition"],
-        "suggestion"
-    );
+    for old in ["block", "advisory"] {
+        fs::write(&rubric, format!("{RULE}    severity: {old}\n")).unwrap();
+        cli(&root, &["validate"], 2);
+    }
     fs::write(
         rubric,
         RULE.replace("flip: true", "flip: true\n    min_confidence: 0.99"),

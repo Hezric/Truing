@@ -45,13 +45,6 @@
         "type": "string"
       },
       "default": []
-    },
-    "advisory_only_roots": {
-      "type": "array",
-      "items": {
-        "type": "string"
-      },
-      "default": []
     }
   },
   "additionalProperties": false,

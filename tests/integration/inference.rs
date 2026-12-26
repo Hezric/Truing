@@ -2,9 +2,7 @@
 
 pub use truing::*;
 
-use cache::{
-    DiskCache, Disposition, Exemption, Severity, content_key, disposition, disposition_for,
-};
+use cache::{DiskCache, Disposition, Exemption, content_key, disposition, disposition_for};
 use engine::{
     BackendAnswer, BackendConfig, BackendKind, CalibrationStats, Choice, Decision, DecisionBackend,
     DecisionClient, EngineError, GoldCase, HttpResponse, HttpTransport, Outcome, ProbabilityKind,
@@ -365,19 +363,10 @@ fn cache_hit_skips_lazy_backend_and_recomputes_policy() {
     let constructed = Arc::new(AtomicUsize::new(0));
     let constructed_clone = constructed.clone();
     let mock_clone = mock.clone();
-    let first = evaluate_with_cache(
-        &profile,
-        &rule,
-        &slice,
-        0.8,
-        Severity::Blocking,
-        None,
-        &mut cache,
-        move || {
-            constructed_clone.fetch_add(1, Ordering::SeqCst);
-            Ok::<SharedMock, EngineError>(mock_clone)
-        },
-    )
+    let first = evaluate_with_cache(&profile, &rule, &slice, 0.8, None, &mut cache, move || {
+        constructed_clone.fetch_add(1, Ordering::SeqCst);
+        Ok::<SharedMock, EngineError>(mock_clone)
+    })
     .unwrap();
     assert_eq!(first.decision, Decision::Violation);
     assert_eq!(first.disposition, Disposition::Blocking);
@@ -389,14 +378,13 @@ fn cache_hit_skips_lazy_backend_and_recomputes_policy() {
     assert!(!mock.calls()[0].2);
     assert!(mock.calls()[1].2);
 
-    // Line shift, advisory severity and an exemption all reuse cached verdicts.
+    // Line shift and an exemption all reuse cached verdicts.
     let moved = test_slice(77, "This text violates the rule.");
-    let advisory = evaluate_with_cache(
+    let replay = evaluate_with_cache(
         &profile,
         &rule,
         &moved,
         0.8,
-        Severity::Advisory,
         None,
         &mut cache,
         || -> Result<SharedMock, EngineError> {
@@ -404,11 +392,11 @@ fn cache_hit_skips_lazy_backend_and_recomputes_policy() {
         },
     )
     .unwrap();
-    assert!(advisory.cached);
-    assert_eq!(advisory.decision, Decision::Violation);
-    assert_eq!(advisory.disposition, Disposition::Suggestion);
-    assert_eq!(advisory.primary_probability, None);
-    assert_eq!(advisory.flip_probability, None);
+    assert!(replay.cached);
+    assert_eq!(replay.decision, Decision::Violation);
+    assert_eq!(replay.disposition, Disposition::Blocking);
+    assert_eq!(replay.primary_probability, None);
+    assert_eq!(replay.flip_probability, None);
     assert_eq!(constructed.load(Ordering::SeqCst), 1);
     assert_eq!(mock.calls().len(), 2);
 
@@ -418,7 +406,6 @@ fn cache_hit_skips_lazy_backend_and_recomputes_policy() {
         &rule,
         &moved,
         0.8,
-        Severity::Blocking,
         Some(&exemption),
         &mut cache,
         || -> Result<SharedMock, EngineError> {
@@ -434,19 +421,10 @@ fn cache_hit_skips_lazy_backend_and_recomputes_policy() {
 
     let wrong_path = Exemption::rule_path("tone", "elsewhere.md");
     assert_eq!(
-        disposition_for(
-            &rule,
-            &moved,
-            Verdict::Violation,
-            Severity::Blocking,
-            Some(&wrong_path),
-        ),
+        disposition_for(&rule, &moved, Verdict::Violation, Some(&wrong_path),),
         Disposition::Blocking
     );
-    assert_eq!(
-        disposition(Verdict::Pass, Severity::Blocking, true),
-        Disposition::Pass
-    );
+    assert_eq!(disposition(Verdict::Pass, true), Disposition::Pass);
 }
 
 #[test]
@@ -462,41 +440,27 @@ fn bidirectional_confirmation_and_needs_review() {
         Ok(native_answer(Choice::Violation, Some(0.8))),
         Ok(native_answer(Choice::Violation, Some(0.8))),
     ]);
-    let result = evaluate_with_cache(
-        &profile,
-        &rule,
-        &slice,
-        0.8,
-        Severity::Blocking,
-        None,
-        &mut cache,
-        || Ok::<_, EngineError>(mock.clone()),
-    )
+    let result = evaluate_with_cache(&profile, &rule, &slice, 0.8, None, &mut cache, || {
+        Ok::<_, EngineError>(mock.clone())
+    })
     .unwrap();
     assert_eq!(result.decision, Decision::Violation);
     assert_eq!(result.disposition, Disposition::Blocking);
     assert_eq!(mock.calls().len(), 2);
 
-    // Inconsistent flip -> needs_review, never cached, exit 0.
+    // Inconsistent flip -> needs_review, never cached, exit 3.
     let mut cache = DiskCache::open(dir.path().join("c2")).unwrap();
     let mock = SharedMock::new(vec![
         Ok(native_answer(Choice::Violation, Some(0.99))),
         Ok(native_answer(Choice::Pass, Some(0.99))),
     ]);
-    let result = evaluate_with_cache(
-        &profile,
-        &rule,
-        &slice,
-        0.8,
-        Severity::Blocking,
-        None,
-        &mut cache,
-        || Ok::<_, EngineError>(mock.clone()),
-    )
+    let result = evaluate_with_cache(&profile, &rule, &slice, 0.8, None, &mut cache, || {
+        Ok::<_, EngineError>(mock.clone())
+    })
     .unwrap();
     assert_eq!(result.decision, Decision::NeedsReview);
     assert_eq!(result.disposition, Disposition::NeedsReview);
-    assert_eq!(result.outcome().exit_code(), 0);
+    assert_eq!(result.outcome().exit_code(), 3);
     assert_eq!(mock.calls().len(), 2);
     assert!(
         cache
@@ -506,16 +470,9 @@ fn bidirectional_confirmation_and_needs_review() {
     );
     mock.push(Ok(native_answer(Choice::Violation, Some(0.99))));
     mock.push(Ok(native_answer(Choice::Violation, Some(0.99))));
-    let retry = evaluate_with_cache(
-        &profile,
-        &rule,
-        &slice,
-        0.8,
-        Severity::Blocking,
-        None,
-        &mut cache,
-        || Ok::<_, EngineError>(mock.clone()),
-    )
+    let retry = evaluate_with_cache(&profile, &rule, &slice, 0.8, None, &mut cache, || {
+        Ok::<_, EngineError>(mock.clone())
+    })
     .unwrap();
     assert_eq!(retry.decision, Decision::Violation);
     assert_eq!(mock.calls().len(), 4);
@@ -526,16 +483,9 @@ fn bidirectional_confirmation_and_needs_review() {
         Ok(native_answer(Choice::Violation, Some(0.95))),
         Ok(native_answer(Choice::Violation, Some(0.79))),
     ]);
-    let result = evaluate_with_cache(
-        &profile,
-        &rule,
-        &slice,
-        0.8,
-        Severity::Blocking,
-        None,
-        &mut cache,
-        || Ok::<_, EngineError>(mock.clone()),
-    )
+    let result = evaluate_with_cache(&profile, &rule, &slice, 0.8, None, &mut cache, || {
+        Ok::<_, EngineError>(mock.clone())
+    })
     .unwrap();
     assert_eq!(result.decision, Decision::NeedsReview);
     assert_eq!(mock.calls().len(), 2);
@@ -552,16 +502,9 @@ fn bidirectional_confirmation_and_needs_review() {
         Ok(native_answer(Choice::Violation, None)),
         Ok(native_answer(Choice::Violation, None)),
     ]);
-    let result = evaluate_with_cache(
-        &profile,
-        &rule,
-        &slice,
-        0.0,
-        Severity::Blocking,
-        None,
-        &mut cache,
-        || Ok::<_, EngineError>(mock.clone()),
-    )
+    let result = evaluate_with_cache(&profile, &rule, &slice, 0.0, None, &mut cache, || {
+        Ok::<_, EngineError>(mock.clone())
+    })
     .unwrap();
     assert_eq!(result.decision, Decision::NeedsReview);
     assert_eq!(result.primary_probability, None);
@@ -570,16 +513,9 @@ fn bidirectional_confirmation_and_needs_review() {
     // Primary pass needs no flip and is cached.
     let mut cache = DiskCache::open(dir.path().join("c5")).unwrap();
     let mock = SharedMock::new(vec![Ok(native_answer(Choice::Pass, Some(0.9)))]);
-    let result = evaluate_with_cache(
-        &profile,
-        &rule,
-        &slice,
-        0.8,
-        Severity::Blocking,
-        None,
-        &mut cache,
-        || Ok::<_, EngineError>(mock.clone()),
-    )
+    let result = evaluate_with_cache(&profile, &rule, &slice, 0.8, None, &mut cache, || {
+        Ok::<_, EngineError>(mock.clone())
+    })
     .unwrap();
     assert_eq!(result.decision, Decision::Pass);
     assert_eq!(mock.calls().len(), 1);
@@ -590,16 +526,9 @@ fn bidirectional_confirmation_and_needs_review() {
         Some(Verdict::Pass)
     );
     let cached_mock = SharedMock::new(vec![]);
-    let hit = evaluate_with_cache(
-        &profile,
-        &rule,
-        &slice,
-        0.8,
-        Severity::Blocking,
-        None,
-        &mut cache,
-        || Ok::<_, EngineError>(cached_mock.clone()),
-    )
+    let hit = evaluate_with_cache(&profile, &rule, &slice, 0.8, None, &mut cache, || {
+        Ok::<_, EngineError>(cached_mock.clone())
+    })
     .unwrap();
     assert!(hit.cached);
     assert_eq!(cached_mock.calls().len(), 0);
@@ -616,16 +545,9 @@ fn chat_backends_never_fabricate_blocking_probability() {
         Ok(chat_answer(Choice::Violation)),
         Ok(chat_answer(Choice::Violation)),
     ]);
-    let evaluation = evaluate_with_cache(
-        &profile,
-        &rule,
-        &slice,
-        0.0,
-        Severity::Blocking,
-        None,
-        &mut cache,
-        || Ok::<_, EngineError>(mock.clone()),
-    )
+    let evaluation = evaluate_with_cache(&profile, &rule, &slice, 0.0, None, &mut cache, || {
+        Ok::<_, EngineError>(mock.clone())
+    })
     .unwrap();
     assert_eq!(evaluation.decision, Decision::NeedsReview);
     assert_eq!(evaluation.disposition, Disposition::NeedsReview);
@@ -651,16 +573,9 @@ fn systemone_adapter_wire_format_and_flip_order() {
     let config = BackendConfig::systemone("http://127.0.0.1:9999").with_timeout_secs(3);
     let backend = DecisionBackend::new(config, transport.clone()).unwrap();
     let mut cache = HashMap::new();
-    let result = evaluate_with_cache(
-        &profile,
-        &rule,
-        &slice,
-        0.8,
-        Severity::Blocking,
-        None,
-        &mut cache,
-        || Ok::<_, EngineError>(backend),
-    )
+    let result = evaluate_with_cache(&profile, &rule, &slice, 0.8, None, &mut cache, || {
+        Ok::<_, EngineError>(backend)
+    })
     .unwrap();
     assert_eq!(result.decision, Decision::Violation);
     assert!(!result.cached);
@@ -689,7 +604,6 @@ fn systemone_adapter_wire_format_and_flip_order() {
         &rule,
         &slice,
         0.8,
-        Severity::Blocking,
         None,
         &mut cache,
         || -> Result<DecisionBackend<MockTransport>, EngineError> {
@@ -816,16 +730,9 @@ fn errors_timeouts_and_unknown_responses_never_store_pass() {
     let mut cache = DiskCache::open(dir.path().join("cache")).unwrap();
 
     let mock = SharedMock::new(vec![Err(EngineError::Unavailable("timeout".into()))]);
-    let error = evaluate_with_cache(
-        &profile,
-        &rule,
-        &slice,
-        0.8,
-        Severity::Blocking,
-        None,
-        &mut cache,
-        || Ok::<_, EngineError>(mock.clone()),
-    )
+    let error = evaluate_with_cache(&profile, &rule, &slice, 0.8, None, &mut cache, || {
+        Ok::<_, EngineError>(mock.clone())
+    })
     .unwrap_err();
     assert!(matches!(error, EngineError::Unavailable(_)));
     assert_eq!(error.exit_code(), 3);
@@ -834,16 +741,9 @@ fn errors_timeouts_and_unknown_responses_never_store_pass() {
 
     mock.push(Ok(native_answer(Choice::Violation, Some(0.9))));
     mock.push(Ok(native_answer(Choice::Pass, Some(0.9))));
-    let review = evaluate_with_cache(
-        &profile,
-        &rule,
-        &slice,
-        0.8,
-        Severity::Blocking,
-        None,
-        &mut cache,
-        || Ok::<_, EngineError>(mock.clone()),
-    )
+    let review = evaluate_with_cache(&profile, &rule, &slice, 0.8, None, &mut cache, || {
+        Ok::<_, EngineError>(mock.clone())
+    })
     .unwrap();
     assert_eq!(review.decision, Decision::NeedsReview);
     assert!(cache.lookup(&key).unwrap().is_none());
@@ -851,16 +751,9 @@ fn errors_timeouts_and_unknown_responses_never_store_pass() {
 
     mock.push(Ok(native_answer(Choice::Violation, Some(0.95))));
     mock.push(Err(EngineError::InvalidResponse("unknown".into())));
-    let error = evaluate_with_cache(
-        &profile,
-        &rule,
-        &slice,
-        0.8,
-        Severity::Blocking,
-        None,
-        &mut cache,
-        || Ok::<_, EngineError>(mock.clone()),
-    )
+    let error = evaluate_with_cache(&profile, &rule, &slice, 0.8, None, &mut cache, || {
+        Ok::<_, EngineError>(mock.clone())
+    })
     .unwrap_err();
     assert!(matches!(error, EngineError::InvalidResponse(_)));
     assert_eq!(error.exit_code(), 3);
@@ -901,16 +794,9 @@ fn errors_timeouts_and_unknown_responses_never_store_pass() {
             transport.clone(),
         )
         .unwrap();
-        let error = evaluate_with_cache(
-            &profile,
-            &rule,
-            &slice,
-            0.8,
-            Severity::Blocking,
-            None,
-            &mut cache,
-            || Ok::<_, EngineError>(backend),
-        )
+        let error = evaluate_with_cache(&profile, &rule, &slice, 0.8, None, &mut cache, || {
+            Ok::<_, EngineError>(backend)
+        })
         .unwrap_err();
         if config_error {
             assert!(matches!(error, EngineError::Config(_)), "{error:?}");
@@ -970,19 +856,10 @@ fn corrupt_cache_fails_before_backend_construction() {
 
     let constructed = Arc::new(AtomicUsize::new(0));
     let constructed_clone = constructed.clone();
-    let error = evaluate_with_cache(
-        &profile,
-        &rule,
-        &slice,
-        0.8,
-        Severity::Blocking,
-        None,
-        &mut cache,
-        move || {
-            constructed_clone.fetch_add(1, Ordering::SeqCst);
-            Ok::<SharedMock, EngineError>(SharedMock::new(vec![]))
-        },
-    )
+    let error = evaluate_with_cache(&profile, &rule, &slice, 0.8, None, &mut cache, move || {
+        constructed_clone.fetch_add(1, Ordering::SeqCst);
+        Ok::<SharedMock, EngineError>(SharedMock::new(vec![]))
+    })
     .unwrap_err();
     assert!(matches!(error, EngineError::Cache(_)));
     assert_eq!(error.exit_code(), 3);
@@ -1005,7 +882,6 @@ fn config_validation_threshold_and_transport_limits() {
             &rule,
             &slice,
             bad_threshold,
-            Severity::Blocking,
             None,
             &mut cache,
             move || {
@@ -1068,15 +944,8 @@ fn config_validation_threshold_and_transport_limits() {
 #[test]
 fn strict_exit_code_priority() {
     assert_eq!(exit_code(&[]), 0);
-    assert_eq!(
-        exit_code(&[
-            Outcome::Pass,
-            Outcome::Suggestion,
-            Outcome::NeedsReview,
-            Outcome::Exempted,
-        ]),
-        0
-    );
+    assert_eq!(exit_code(&[Outcome::Blocking, Outcome::NeedsReview]), 3);
+    assert_eq!(exit_code(&[Outcome::Pass, Outcome::Exempted,]), 0);
     assert_eq!(exit_code(&[Outcome::Blocking]), 1);
     assert_eq!(exit_code(&[Outcome::Pass, Outcome::Blocking]), 1);
     assert_eq!(
@@ -1128,8 +997,7 @@ fn strict_exit_code_priority() {
 
     for (disposition, expected) in [
         (Disposition::Pass, 0),
-        (Disposition::Suggestion, 0),
-        (Disposition::NeedsReview, 0),
+        (Disposition::NeedsReview, 3),
         (Disposition::Exempted, 0),
         (Disposition::Blocking, 1),
     ] {
@@ -1272,16 +1140,9 @@ fn ureq_transport_end_to_end_mock_http_and_zero_cached_requests() {
     let backend = DecisionBackend::new(config, UreqTransport::default()).unwrap();
     let mut cache = DiskCache::open(dir.path().join("cache")).unwrap();
 
-    let result = evaluate_with_cache(
-        &profile,
-        &rule,
-        &slice,
-        0.8,
-        Severity::Blocking,
-        None,
-        &mut cache,
-        || Ok::<_, EngineError>(backend),
-    )
+    let result = evaluate_with_cache(&profile, &rule, &slice, 0.8, None, &mut cache, || {
+        Ok::<_, EngineError>(backend)
+    })
     .unwrap();
     assert_eq!(result.decision, Decision::Violation);
     assert_eq!(result.primary_probability, Some(0.9));
@@ -1301,7 +1162,6 @@ fn ureq_transport_end_to_end_mock_http_and_zero_cached_requests() {
         &rule,
         &slice,
         0.8,
-        Severity::Advisory,
         None,
         &mut cache,
         || -> Result<DecisionBackend<UreqTransport>, EngineError> {
@@ -1311,6 +1171,6 @@ fn ureq_transport_end_to_end_mock_http_and_zero_cached_requests() {
     .unwrap();
     assert!(hit.cached);
     assert_eq!(hit.decision, Decision::Violation);
-    assert_eq!(hit.disposition, Disposition::Suggestion);
+    assert_eq!(hit.disposition, Disposition::Blocking);
     assert_eq!(server.count.load(Ordering::SeqCst), count_before);
 }

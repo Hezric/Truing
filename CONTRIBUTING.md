@@ -4,7 +4,7 @@
 
 GitHub Issues in `Hezric/Truing` is the formal tracker. A specification is a parent issue; implementation tickets are native sub-issues. Use `gh issue create` and `gh api repos/Hezric/Truing/issues/<parent>/sub_issues -F sub_issue_id=<child-database-id>` to attach them. Dependencies are explicit issue links in the body. This declaration is complete: no separate tracker setup document is required, and formal delivery stays in Issues rather than `.scratch/`.
 
-Labels map ticket state: `ready-for-agent` -> `in-progress` -> `done`; a blocked ticket uses `blocked` with the exact prerequisite. Accepting completion closes the ticket and records its commit/PR plus verification; close the parent when every sub-issue is accepted. Use Git and Issues for progress. Canonical domain language belongs in root `GLOSSARY.md` when needed, architectural rationale in `docs/adr/`, and delivered behavior in `docs/features/`. Create these lazily for real consumers. See [Public collaboration](AGENTS.md#public-collaboration) and the repository's agent entry for the current-behavior authority.
+Labels map ticket state: `ready-for-agent` -> `in-progress` -> `done`; a blocked ticket uses `blocked` with the exact prerequisite. Accepting completion closes the ticket and records its commit/PR plus verification; close the parent when every sub-issue is accepted. Use Git and Issues for progress. Canonical domain language belongs in root `GLOSSARY.md` when needed, enforceable constraints in checks, and delivered behavior in `docs/features/`. Create these lazily for real consumers. See [Public collaboration](AGENTS.md#public-collaboration) and the repository's agent entry for the current-behavior authority.
 
 ## Delivery closeout
 

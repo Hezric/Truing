@@ -22,21 +22,6 @@ pub const RUBRIC_RELATIVE: &str = "rubric.yaml";
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum Severity {
-    Advisory,
-    Block,
-}
-
-impl Severity {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Advisory => "advisory",
-            Self::Block => "block",
-        }
-    }
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -129,7 +114,6 @@ pub struct RuleSpec {
     pub id: String,
     pub selector: Selector,
     pub primitive: Primitive,
-    pub severity: Severity,
     pub instructions: String,
     pub axis_definitions: String,
     pub criteria: Option<Criteria>,
@@ -305,7 +289,6 @@ struct RuleFile {
     id: String,
     selector: Selector,
     primitive: Primitive,
-    severity: Severity,
     #[schemars(length(min = 1))]
     instructions: String,
     #[serde(default)]
@@ -423,13 +406,11 @@ fn choices(root: &Path, source: &ChoicesFrom) -> Result<Value, String> {
 fn compile(root: &Path, input: RuleFile, today: Date) -> Result<RuleSpec, String> {
     let mut semantic = serde_json::to_value(&input).map_err(|e| e.to_string())?;
     let fields = semantic.as_object_mut().unwrap();
-    fields.shift_remove("severity");
     fields.shift_remove("exemptions");
     let RuleFile {
         id,
         selector,
         primitive,
-        severity,
         instructions,
         axis_definitions,
         criteria,
@@ -520,7 +501,6 @@ fn compile(root: &Path, input: RuleFile, today: Date) -> Result<RuleSpec, String
         id,
         selector,
         primitive,
-        severity,
         instructions,
         axis_definitions,
         criteria,
@@ -906,9 +886,7 @@ pub fn parse_rubric_at(root: &Path, raw_text: &str, today: Date) -> Result<Rubri
         let raw: oneyaml::Value = oneyaml::from_str(text).map_err(|_| "invalid rubric YAML")?;
         let input: RubricFile =
             serde_json::from_value(serde_json::to_value(raw).map_err(|_| "invalid rubric")?)
-                .map_err(
-                    |_| "invalid rubric fields (check selector, primitive, severity and prefilter)",
-                )?;
+                .map_err(|_| "invalid rubric fields (check selector, primitive and prefilter)")?;
         if input.schema_version != SCHEMA_VERSION {
             return Err("expected schema_version 1".into());
         }

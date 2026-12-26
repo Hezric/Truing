@@ -1,6 +1,6 @@
 [package]
 name = "truing"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 description = "Check prose against project rules with local decision models"
 repository = "https://github.com/Hezric/Truing"

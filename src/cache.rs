@@ -37,17 +37,10 @@ pub fn key_hex(key: &Key) -> String {
     text
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Severity {
-    Blocking,
-    Advisory,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Disposition {
     Pass,
-    Suggestion,
     NeedsReview,
     Blocking,
     Exempted,
@@ -83,16 +76,13 @@ impl Exemption {
     }
 }
 
-/// Severity and exemptions never enter the content key; they are recomputed
+/// Exemptions never enter the content key; they are recomputed
 /// from a cached verdict on every run.
-pub fn disposition(verdict: Verdict, severity: Severity, exempt: bool) -> Disposition {
+pub fn disposition(verdict: Verdict, exempt: bool) -> Disposition {
     match verdict {
         Verdict::Pass => Disposition::Pass,
         Verdict::Violation if exempt => Disposition::Exempted,
-        Verdict::Violation => match severity {
-            Severity::Blocking => Disposition::Blocking,
-            Severity::Advisory => Disposition::Suggestion,
-        },
+        Verdict::Violation => Disposition::Blocking,
     }
 }
 
@@ -100,11 +90,10 @@ pub fn disposition_for(
     rule: &Rule,
     slice: &Slice,
     verdict: Verdict,
-    severity: Severity,
     exemption: Option<&Exemption>,
 ) -> Disposition {
     let exempt = exemption.is_some_and(|item| item.applies(rule, slice));
-    disposition(verdict, severity, exempt)
+    disposition(verdict, exempt)
 }
 
 /// Directory of content-addressed verdict files.

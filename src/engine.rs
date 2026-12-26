@@ -1,4 +1,4 @@
-use crate::cache::{Disposition, Exemption, Severity, content_key, disposition, disposition_for};
+use crate::cache::{Disposition, Exemption, content_key, disposition, disposition_for};
 use crate::{Profile, Results, Rule, Slice, Verdict};
 use serde_json::{self as json, json};
 use std::fmt;
@@ -35,7 +35,6 @@ impl EngineError {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Outcome {
     Pass,
-    Suggestion,
     NeedsReview,
     Blocking,
     Exempted,
@@ -49,9 +48,9 @@ impl Outcome {
     pub fn exit_code(&self) -> u8 {
         match self {
             Self::ConfigError(_) | Self::PrivacyError(_) => 2,
-            Self::Unavailable(_) | Self::InsufficientCoverage(_) => 3,
+            Self::NeedsReview | Self::Unavailable(_) | Self::InsufficientCoverage(_) => 3,
             Self::Blocking => 1,
-            Self::Pass | Self::Suggestion | Self::NeedsReview | Self::Exempted => 0,
+            Self::Pass | Self::Exempted => 0,
         }
     }
 }
@@ -60,7 +59,6 @@ impl From<Disposition> for Outcome {
     fn from(value: Disposition) -> Self {
         match value {
             Disposition::Pass => Self::Pass,
-            Disposition::Suggestion => Self::Suggestion,
             Disposition::NeedsReview => Self::NeedsReview,
             Disposition::Blocking => Self::Blocking,
             Disposition::Exempted => Self::Exempted,
@@ -68,7 +66,7 @@ impl From<Disposition> for Outcome {
     }
 }
 
-/// Priority: configuration/privacy (2) > unavailable/coverage (3) >
+/// Priority: configuration/privacy (2) > review/unavailable/coverage (3) >
 /// unexempted blocking (1) > clean outcomes (0).
 pub fn exit_code(outcomes: &[Outcome]) -> u8 {
     outcomes
@@ -153,7 +151,6 @@ pub fn evaluate_with_cache<B: DecisionClient>(
     rule: &Rule,
     slice: &Slice,
     threshold: f64,
-    severity: Severity,
     exemption: Option<&Exemption>,
     cache: &mut (impl Results + ?Sized),
     make_backend: impl FnOnce() -> Result<B, EngineError>,
@@ -167,7 +164,7 @@ pub fn evaluate_with_cache<B: DecisionClient>(
     let key = content_key(profile, rule, &slice.state);
     let hit = cache.lookup(&key).map_err(EngineError::Cache)?;
     if let Some(verdict) = hit {
-        let disposition = disposition_for(rule, slice, verdict, severity, exemption);
+        let disposition = disposition_for(rule, slice, verdict, exemption);
         return Ok(Evaluation {
             decision: decision_for(verdict),
             disposition,
@@ -181,7 +178,7 @@ pub fn evaluate_with_cache<B: DecisionClient>(
     let primary = backend.answer(rule, &slice.state, false)?;
     let (decision, disposition, primary_probability, flip_probability) = match primary.choice {
         Choice::Pass => {
-            let disposition = disposition(Verdict::Pass, severity, exempt);
+            let disposition = disposition(Verdict::Pass, exempt);
             (Decision::Pass, disposition, primary.probability, None)
         }
         Choice::Violation => {
@@ -196,7 +193,7 @@ pub fn evaluate_with_cache<B: DecisionClient>(
                 && primary_probability.is_some_and(|value| value >= threshold)
                 && flip_probability.is_some_and(|value| value >= threshold);
             if confirmed {
-                let disposition = disposition(Verdict::Violation, severity, exempt);
+                let disposition = disposition(Verdict::Violation, exempt);
                 (
                     Decision::Violation,
                     disposition,

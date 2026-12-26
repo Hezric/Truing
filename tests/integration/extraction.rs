@@ -59,7 +59,6 @@ rules:
     violation_options:
       - violation
     flip: true
-    severity: advisory
 {extra_rule}    exemptions: []
 "#
     )
@@ -78,7 +77,6 @@ fn parses_valid_rubric_and_builds_canonical_rule() {
     assert_eq!(parsed.rules.len(), 1);
     let rule = &parsed.rules[0];
     assert_eq!(rule.id, "test-rule");
-    assert_eq!(rule.severity, Severity::Advisory);
     assert_eq!(rule.primitive, Primitive::Choice);
     assert_eq!(rule.selector.extract, ExtractKind::WholeFile);
     assert_eq!(rule.selector.paths, vec!["docs/**/*.md"]);
@@ -104,14 +102,10 @@ fn parses_valid_rubric_and_builds_canonical_rule() {
 }
 
 #[test]
-fn rule_hash_ignores_severity_and_exemptions_but_changes_with_rule_text() {
+fn rule_hash_ignores_exemptions_but_changes_with_rule_text() {
     let temp = TempDir::new();
     let base = load_fixture(temp.root(), &choice_rubric(&["data.yaml"], "")).unwrap();
     let base_sha = base.rules[0].rule_sha.clone();
-    let block = choice_rubric(&["data.yaml"], "").replace("severity: advisory", "severity: block");
-    let block_rule = load_fixture(temp.root(), &block).unwrap();
-    assert_eq!(block_rule.rules[0].severity, Severity::Block);
-    assert_eq!(block_rule.rules[0].rule_sha, base_sha);
 
     let exempt = choice_rubric(&["data.yaml"], "").replace(
         "    exemptions: []",
@@ -151,7 +145,7 @@ fn rejects_closed_schema_violations() {
             format!("schema_version: 1\nrules:\n{rule_block}\n{rule_block}")
         }),
         ("bad id", valid.replace("id: test-rule", "id: Test Rule")),
-        ("bad severity", valid.replace("severity: advisory", "severity: critical")),
+        ("bad severity", valid.replace("flip: true", "flip: true\n    severity: block")),
         ("flip missing", valid.replace("    flip: true\n", "")),
         ("flip false", valid.replace("flip: true", "flip: false")),
         ("allow_empty wrong type", valid.replace("    exemptions: []", "    allow_empty: yes\n    exemptions: []")),
@@ -189,7 +183,6 @@ rules:
     instructions: |
       Does the slice violate the rule?
     flip: true
-    severity: block
     exemptions: []
 "#;
     let parsed = load_fixture(temp.root(), noul).unwrap();
@@ -1108,4 +1101,40 @@ fn yaml_comments_and_anonymous_items_are_independent_of_position() {
         extract(r#"["zero","one"]"#)[1].state
     );
     assert!(extract_pieces(ExtractKind::StructuredItems, 100, "bad.json", "{a: 1}").is_err());
+}
+
+#[test]
+fn access_cards_are_pruned_and_never_loaded_indirectly() {
+    let temp = TempDir::new();
+    let root = temp.root();
+    temp.write("inventory/access/private.md", "Private.");
+    temp.write("inventory/accessories/public.md", "Public.");
+    temp.write("inventory/access/base.yaml", &choice_rubric(&["*.md"], ""));
+    temp.write("inventory/access/axes.yaml", "owners: [public, private]");
+    for dir in [root.to_path_buf(), root.join("inventory")] {
+        let (pieces, stats) = collect_repo(
+            &dir,
+            &["**/*.md".into()],
+            ExtractKind::WholeFile,
+            1024,
+            None,
+        )
+        .unwrap();
+        assert_eq!(stats.blocked, 0);
+        assert_eq!(pieces.len(), 1);
+        assert!(pieces[0].path.ends_with("accessories/public.md"));
+    }
+    let target = root.join("inventory").join("access");
+    assert!(safe_root(&target).is_err());
+    assert!(resolve_repo_file(root, &target.join("private.md")).is_err());
+    let link = root.join("alias");
+    assert!(create_dir_link(&link, &target));
+    for prefix in ["inventory/access", "./inventory/access", "alias"] {
+        let base = format!("schema_version: 1\nextends: {prefix}/base.yaml\n");
+        assert!(load_fixture(root, &base).is_err());
+        let extra =
+            format!("    choices_from:\n      path: {prefix}/axes.yaml\n      keys: [owners]\n");
+        assert!(load_fixture(root, &choice_rubric(&["*.md"], &extra)).is_err());
+    }
+    remove_dir_link(&link).unwrap();
 }

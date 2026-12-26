@@ -14,7 +14,6 @@ rules:
     violation_options: [violation]
     flip: true
     min_confidence: 0.8
-    severity: block
   - id: release-intro-human-readable
     allow_empty: true
     selector:
@@ -30,4 +29,3 @@ rules:
     violation_options: [violation]
     flip: true
     min_confidence: 0.8
-    severity: block

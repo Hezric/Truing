@@ -65,7 +65,6 @@ rules:
     primitive: noul
     instructions: Does this text insult the reader?
     flip: true
-    severity: block
 ```
 
 Start a local model server that supports `/v1/systemone` on IPv4 loopback port 8080. Truing leaves model installation and startup to you. Both `validate` and `status` work offline.
@@ -83,13 +82,13 @@ Remote inference sends selected text to a server. It requires both `allow_remote
 
 For cross-run caching, pin the model identity in the [host policy](schemas/policy.schema.json). The server must return the pinned identity with each decision. Without a pin, decisions last for one invocation. See [host setup](docs/features/contracts.md#host-policy) for the file location and fields.
 
-A completed run prints one JSON object without source text. Diagnostics go to stderr. Chat protocols lack calibrated probabilities, so suspected violations produce `needs_review` and do not block a commit.
+A completed run prints one JSON object without source text. Diagnostics go to stderr. Chat protocols lack calibrated probabilities, so suspected violations produce `needs_review` and block commits until resolved.
 
 | Exit code | Meaning |
 | --- | --- |
-| `0` | No blocking findings, possibly suggestions or items to review |
+| `0` | All checks passed or were exempted |
 | `1` | At least one unexempted blocking violation |
 | `2` | Invalid configuration, input or privacy failure |
-| `3` | Backend or cache unavailable, or insufficient coverage |
+| `3` | Review required, insufficient coverage, or backend or cache unavailable |
 
 Use `truing eval gold.json` to score gold cases offline. See the [evaluation contract](docs/features/contracts.md) for examples, protocols and hooks.
