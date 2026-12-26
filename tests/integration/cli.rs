@@ -335,12 +335,22 @@ fn unavailable_backend_returns_two_without_a_partial_report() {
     let repo = repo();
     fs::write(repo.path().join("a.md"), "Synthetic input.").unwrap();
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port().to_string();
+    let address = listener.local_addr().unwrap();
+    let port = address.port().to_string();
+    let backend = listener.try_clone().unwrap();
     let rejector = std::thread::spawn(move || {
-        let _ = listener.accept();
+        let (socket, _) = backend.accept().unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        socket.peek(&mut [0]).unwrap()
     });
     let output = cli(&repo, &["run", "--no-state", "--port", &port], 2);
-    rejector.join().unwrap();
+    // Wake accept on early CLI failure. An empty connection cannot satisfy the test.
+    if !rejector.is_finished() {
+        drop(std::net::TcpStream::connect(address).unwrap());
+    }
+    assert_eq!(rejector.join().unwrap(), 1, "no backend request");
     assert!(output.stdout.is_empty());
     assert!(!output.stderr.is_empty());
 }
