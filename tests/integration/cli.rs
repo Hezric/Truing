@@ -97,7 +97,7 @@ fn commands_and_closed_config() {
     cli(&root, &["--help"], 0);
     cli(&root, &["validate"], 0);
     assert_eq!(report(cli(&root, &["status"], 0))["rules"][0]["id"], "tone");
-    cli(&root, &["run", "."], 3);
+    cli(&root, &["run", "."], 2);
     cli(&root, &["validate", "--rubric", "../outside"], 2);
     fs::write(root.path().join("gold.json"),r#"[{"expected":"violation","actual":"violation","probability":0.9},{"expected":"pass","actual":"needs_review"}]"#).unwrap();
     let stats = report(cli(&root, &["eval", "gold.json"], 0));
@@ -112,6 +112,35 @@ fn commands_and_closed_config() {
         fs::write(root.path().join("truing.yaml"), config).unwrap();
         cli(&root, &["validate"], 2);
     }
+}
+
+#[test]
+fn review_blocks_with_evidence() {
+    let root = repo();
+    fs::write(root.path().join("a.md"), "A paragraph.").unwrap();
+    let server = Server::http("127.0.0.1:0").unwrap();
+    let port = server.server_addr().to_ip().unwrap().port().to_string();
+    let worker = std::thread::spawn(move || {
+        for (choice, probability) in [("violation", 0.93), ("pass", 0.87)] {
+            let request = server
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap()
+                .unwrap();
+            request
+                .respond(Response::from_string(
+                    json!({"answers":{"tone":{"choice":choice,"probability":probability}}})
+                        .to_string(),
+                ))
+                .unwrap();
+        }
+    });
+    let data = report(cli(&root, &["run", "--port", &port, "--no-state"], 1));
+    let finding = &data["findings"][0];
+    assert_eq!(finding["verdict"], "needs_review");
+    assert_eq!(finding["review_reason"], "flip_inconsistent");
+    assert_eq!(finding["primary_probability"], 0.93);
+    assert_eq!(finding["flip_probability"], 0.87);
+    worker.join().unwrap();
 }
 
 #[test]
@@ -201,7 +230,7 @@ fn preflight_before_inference_and_cross_process_reuse() {
         RULE.replace("flip: true", "flip: true\n    min_confidence: 0.99"),
     )
     .unwrap();
-    cli(&root, &args, 3);
+    cli(&root, &args, 2);
     worker.join().unwrap();
 }
 
@@ -287,7 +316,7 @@ fn repository_rules_cover_the_contract_and_keep_linters_external() {
 }
 
 #[test]
-fn unavailable_backend_returns_three_without_a_partial_report() {
+fn unavailable_backend_returns_two_without_a_partial_report() {
     let repo = repo();
     fs::write(repo.path().join("a.md"), "Synthetic input.").unwrap();
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -295,7 +324,7 @@ fn unavailable_backend_returns_three_without_a_partial_report() {
     let rejector = std::thread::spawn(move || {
         let _ = listener.accept();
     });
-    let output = cli(&repo, &["run", "--no-state", "--port", &port], 3);
+    let output = cli(&repo, &["run", "--no-state", "--port", &port], 2);
     rejector.join().unwrap();
     assert!(output.stdout.is_empty());
     assert!(!output.stderr.is_empty());

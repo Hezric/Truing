@@ -493,7 +493,11 @@ fn compile(root: &Path, input: RuleFile, today: Date) -> Result<RuleSpec, String
     } else {
         Prefilter::None
     });
-    let slicer_version = format!("{SLICER_VERSION}:{}", selector.extract.as_str());
+    let version = match selector.extract {
+        ExtractKind::MarkdownSections | ExtractKind::MarkdownOverview => "truing-slicer-2",
+        _ => SLICER_VERSION,
+    };
+    let slicer_version = format!("{version}:{}", selector.extract.as_str());
     let context_sha = sha256_text(&json!([axis_definitions, resolved_choices]).to_string());
     let rule_sha =
         sha256_text(&json!([semantic, context_sha, slicer_version, POLICY_REVISION]).to_string());

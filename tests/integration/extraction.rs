@@ -1104,6 +1104,19 @@ fn yaml_comments_and_anonymous_items_are_independent_of_position() {
 }
 
 #[test]
+fn markdown_context_preserves_paragraphs_within_budget() {
+    let text = "# Need\n\nMotivation.\n\n# Alternatives\n\nDifference.\n\n# Setup\n\nSteps.";
+    let sections = extract_pieces(ExtractKind::MarkdownSections, 100, "a.md", text).unwrap();
+    assert_eq!(sections.len(), 3);
+    assert_eq!(sections[0].state, "# Need\n\nMotivation.");
+    let intro = extract_pieces(ExtractKind::MarkdownOverview, 100, "a.md", text).unwrap();
+    assert_eq!(intro.len(), 1);
+    assert!(intro[0].state.contains("Difference."));
+    assert!(!intro[0].state.contains("Steps."));
+    assert!(extract_pieces(ExtractKind::MarkdownOverview, 10, "a.md", text).is_err());
+}
+
+#[test]
 fn access_cards_are_pruned_and_never_loaded_indirectly() {
     let temp = TempDir::new();
     let root = temp.root();
@@ -1137,4 +1150,42 @@ fn access_cards_are_pruned_and_never_loaded_indirectly() {
         assert!(load_fixture(root, &choice_rubric(&["*.md"], &extra)).is_err());
     }
     remove_dir_link(&link).unwrap();
+}
+
+#[test]
+fn golden_cases_cover_each_rule_and_boundary_in_both_directions() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let cases: Vec<serde_json::Value> =
+        serde_json::from_str(include_str!("golden_cases.json")).unwrap();
+    let mut rules = load_rubric(root, Some(Path::new(".config/truing/rubric.yaml")))
+        .unwrap()
+        .rules;
+    rules.extend(
+        load_rubric(root, Some(Path::new(".config/truing/delivery.yaml")))
+            .unwrap()
+            .rules,
+    );
+    for case in &cases {
+        let rule = rules
+            .iter()
+            .find(|r| case["rule_id"] == r.id)
+            .expect("unknown golden rule");
+        let state = case["state"].as_str().unwrap();
+        let pieces = rule.extract_pieces("example.md", state).unwrap();
+        assert_eq!(pieces.len(), 1);
+        assert_eq!(pieces[0].state, state);
+    }
+    for rule in rules {
+        for boundary in [false, true] {
+            for violation in [false, true] {
+                assert!(
+                    cases.iter().any(|c| c["rule_id"] == rule.id
+                        && c["boundary"] == boundary
+                        && c["expected_violation"] == violation),
+                    "missing golden case for {} (boundary={boundary}, violation={violation})",
+                    rule.id
+                );
+            }
+        }
+    }
 }

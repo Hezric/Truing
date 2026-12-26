@@ -10,6 +10,8 @@ The [rubric](../../schemas/rubric.schema.json) defaults to `rubric.yaml`. The op
 
 The binary decision prompt incorporates the primitive, instructions, criteria and violation labels. A `noul` question asks directly about a violation. For `choice`, supply at least two named criteria and identify the violating labels in `violation_options`. For `score`, describe the violating score in the instructions. The output remains binary. A `note_fact` prefilter skips recognizable factual notes before inference. A missing selection requires `allow_empty: true`.
 
+Use `markdown_overview` to evaluate a preamble and the first two headed sections together. An oversized overview fails extraction. `markdown_sections` keeps each section together when it fits and falls back to paragraph chunks for longer sections. `whole_file` evaluates paragraphs independently.
+
 A rubric can name one base using `extends: rules/base.yaml`. Resolve that file from the project root. URLs, absolute paths, traversal, links outside the repository, duplicate rule IDs and nested inheritance are errors. Base rules come first. Local `rules` append new IDs. Top-level `exemptions` maps existing rule IDs to lists of exemption bindings. Unknown IDs fail validation. No remote loading, commands or field merging occur.
 
 ## Host policy
@@ -40,7 +42,7 @@ Pin `expected_fingerprint` or a lowercase 64-digit hexadecimal `model_sha256` in
 
 Install the CLI on PATH and provide a local server for cache misses. The pre-commit hook, Lefthook command and composite action each invoke `truing run . --format json` once per workspace. Language linters run separately.
 
-A complete run emits a UTF-8 JSON object with integer `version` 1, `skipped` and `findings`. Each finding has `rule_id`, `path`, one-based `line`, `verdict` (pass, violation, needs_review), `disposition` and boolean `cached`. Diagnostics go to stderr. Exit priority is 2 (configuration or privacy), 3 (review required, unavailable or incomplete), 1 (blocking), then 0. A completed run with pending reviews emits findings and exits 3. Errors emit diagnostics without a report.
+A complete run emits a UTF-8 JSON object with integer `version` 1, `skipped` and `findings`. Each finding has `rule_id`, `path`, one-based `line`, `verdict` (pass, violation, needs_review), `disposition` and boolean `cached`. Diagnostics go to stderr. Exit 0 means all findings passed or were exempted. Both unexempted violations and pending reviews block with exit 1. Configuration, privacy, coverage and runtime errors return 2 and take priority. Pending reviews include `primary_probability` and `flip_probability` for the chosen options (null when unavailable). The first applicable `review_reason` is `flip_inconsistent` for conflicting choices, `missing_probability` for uncalibrated agreement, or `low_confidence` for agreement below threshold on either call.
 
 For offline calibration, run `truing eval gold.json` on an array of recorded decisions. The optional probability is the native probability of violation. Omit it for chat. Accuracy excludes reviews, coverage counts confirmed decisions, and Brier score uses only supplied probabilities.
 

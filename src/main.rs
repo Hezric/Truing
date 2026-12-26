@@ -132,7 +132,7 @@ fn execute(cmd: &Command, home: &Path, cwd: &Path) -> Result<(u8, Value), Engine
                 .map_err(|_| EngineError::Config("invalid gold cases".into()))?;
             let stats = CalibrationStats::from_gold(&cases)?;
             return Ok((
-                if stats.total == 0 { 3 } else { 0 },
+                if stats.total == 0 { 2 } else { 0 },
                 json!({"version":SCHEMA_VERSION,"total":stats.total,"accuracy":stats.accuracy(),"coverage":stats.coverage(),"brier_score":stats.brier_score(),"needs_review":stats.needs_review}),
             ));
         }
@@ -260,7 +260,13 @@ fn execute(cmd: &Command, home: &Path, cwd: &Path) -> Result<(u8, Value), Engine
                 || run.backend(&endpoint, &policy, &transport),
             )?;
             outcomes.push(result.outcome());
-            findings.push(json!({"rule_id":rule.id,"path":slice.path,"line":slice.line,"verdict":result.decision,"disposition":result.disposition,"cached":result.cached}));
+            let mut finding = json!({"rule_id":rule.id,"path":slice.path,"line":slice.line,"verdict":result.decision,"disposition":result.disposition,"cached":result.cached});
+            if let Some(reason) = result.review_reason {
+                finding["review_reason"] = json!(reason);
+                finding["primary_probability"] = json!(result.primary_probability);
+                finding["flip_probability"] = json!(result.flip_probability);
+            }
+            findings.push(finding);
         }
     }
     Ok((

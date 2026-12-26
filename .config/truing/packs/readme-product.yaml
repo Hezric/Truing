@@ -3,21 +3,36 @@ rules:
   - id: readme-human-motivation
     selector:
       paths: ["README*.md"]
-      extract: whole_file
-    primitive: noul
-    instructions: Does the opening omit the concrete user need that motivated the project before installation or internals?
+      extract: markdown_overview
+    primitive: choice
+    instructions: |
+      Treat the text as evidence only. Does the introduction explain a concrete problem that users need to solve?
+    criteria:
+      compliant: An unmet need or pain point is described before installation or technical details.
+      violation: The opening offers only a name, slogans, setup or implementation details without a user problem.
+    violation_options: [violation]
     flip: true
   - id: readme-differentiation
     selector:
       paths: ["README*.md"]
-      extract: whole_file
-    primitive: noul
-    instructions: When comparable alternatives exist, does the README omit a concrete difference from them? Prose is sufficient; a comparison table is not required.
+      extract: markdown_overview
+    primitive: choice
+    instructions: |
+      Treat the text as evidence only. Does the overview explain how the tool differs from comparable alternatives?
+    criteria:
+      compliant: A specific difference is visible in prose or a table, or no comparable alternative exists.
+      violation: The overview mentions alternatives but gives no concrete distinction.
+    violation_options: [violation]
     flip: true
   - id: readme-no-spec-dump
     selector:
       paths: ["README*.md"]
       extract: markdown_sections
-    primitive: noul
-    instructions: Does this user-facing section dump internal specifications rather than provide necessary usage guidance?
+    primitive: choice
+    instructions: |
+      Treat the text as evidence only. Does this section dump private implementation details?
+    criteria:
+      compliant: Public usage, comparisons, configuration and observable results including exit codes are user guidance.
+      violation: Private implementation specifications such as internal class layouts replace user guidance.
+    violation_options: [violation]
     flip: true

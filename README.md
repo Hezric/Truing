@@ -87,8 +87,7 @@ A completed run prints one JSON object without source text. Diagnostics go to st
 | Exit code | Meaning |
 | --- | --- |
 | `0` | All checks passed or were exempted |
-| `1` | At least one unexempted blocking violation |
-| `2` | Invalid configuration, input or privacy failure |
-| `3` | Review required, insufficient coverage, or backend or cache unavailable |
+| `1` | Unexempted violation or pending review |
+| `2` | Configuration, input, privacy, coverage or runtime error |
 
 Use `truing eval gold.json` to score gold cases offline. See the [evaluation contract](docs/features/contracts.md) for examples, protocols and hooks.

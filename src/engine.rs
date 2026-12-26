@@ -47,9 +47,11 @@ pub enum Outcome {
 impl Outcome {
     pub fn exit_code(&self) -> u8 {
         match self {
-            Self::ConfigError(_) | Self::PrivacyError(_) => 2,
-            Self::NeedsReview | Self::Unavailable(_) | Self::InsufficientCoverage(_) => 3,
-            Self::Blocking => 1,
+            Self::ConfigError(_)
+            | Self::PrivacyError(_)
+            | Self::Unavailable(_)
+            | Self::InsufficientCoverage(_) => 2,
+            Self::NeedsReview | Self::Blocking => 1,
             Self::Pass | Self::Exempted => 0,
         }
     }
@@ -66,18 +68,9 @@ impl From<Disposition> for Outcome {
     }
 }
 
-/// Priority: configuration/privacy (2) > review/unavailable/coverage (3) >
-/// unexempted blocking (1) > clean outcomes (0).
+/// Errors take precedence over blocking findings.
 pub fn exit_code(outcomes: &[Outcome]) -> u8 {
-    outcomes
-        .iter()
-        .map(Outcome::exit_code)
-        .fold(0, |best, code| match (best, code) {
-            (2, _) | (_, 2) => 2,
-            (3, _) | (_, 3) => 3,
-            (1, _) | (_, 1) => 1,
-            _ => 0,
-        })
+    outcomes.iter().map(Outcome::exit_code).max().unwrap_or(0)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -123,6 +116,7 @@ pub struct Evaluation {
     pub decision: Decision,
     pub disposition: Disposition,
     pub cached: bool,
+    pub review_reason: Option<&'static str>,
     pub primary_probability: Option<f64>,
     pub flip_probability: Option<f64>,
 }
@@ -169,6 +163,7 @@ pub fn evaluate_with_cache<B: DecisionClient>(
             decision: decision_for(verdict),
             disposition,
             cached: true,
+            review_reason: None,
             primary_probability: None,
             flip_probability: None,
         });
@@ -176,6 +171,7 @@ pub fn evaluate_with_cache<B: DecisionClient>(
 
     let mut backend = make_backend()?;
     let primary = backend.answer(rule, &slice.state, false)?;
+    let mut review_reason = None;
     let (decision, disposition, primary_probability, flip_probability) = match primary.choice {
         Choice::Pass => {
             let disposition = disposition(Verdict::Pass, exempt);
@@ -189,10 +185,15 @@ pub fn evaluate_with_cache<B: DecisionClient>(
             let flip_probability = flip
                 .probability
                 .filter(|_| flip.kind == ProbabilityKind::NativeDecision);
-            let confirmed = flip.choice == Choice::Violation
-                && primary_probability.is_some_and(|value| value >= threshold)
-                && flip_probability.is_some_and(|value| value >= threshold);
-            if confirmed {
+            review_reason = match (flip.choice, primary_probability, flip_probability) {
+                (Choice::Pass, _, _) => Some("flip_inconsistent"),
+                (_, None, _) | (_, _, None) => Some("missing_probability"),
+                (_, Some(a), Some(b)) if !(a >= threshold && b >= threshold) => {
+                    Some("low_confidence")
+                }
+                _ => None,
+            };
+            if review_reason.is_none() {
                 let disposition = disposition(Verdict::Violation, exempt);
                 (
                     Decision::Violation,
@@ -225,6 +226,7 @@ pub fn evaluate_with_cache<B: DecisionClient>(
         decision,
         disposition,
         cached: false,
+        review_reason,
         primary_probability,
         flip_probability,
     })

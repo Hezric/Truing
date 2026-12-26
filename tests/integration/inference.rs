@@ -448,7 +448,7 @@ fn bidirectional_confirmation_and_needs_review() {
     assert_eq!(result.disposition, Disposition::Blocking);
     assert_eq!(mock.calls().len(), 2);
 
-    // Inconsistent flip -> needs_review, never cached, exit 3.
+    // Inconsistent flip -> needs_review, never cached, exit 1.
     let mut cache = DiskCache::open(dir.path().join("c2")).unwrap();
     let mock = SharedMock::new(vec![
         Ok(native_answer(Choice::Violation, Some(0.99))),
@@ -460,7 +460,8 @@ fn bidirectional_confirmation_and_needs_review() {
     .unwrap();
     assert_eq!(result.decision, Decision::NeedsReview);
     assert_eq!(result.disposition, Disposition::NeedsReview);
-    assert_eq!(result.outcome().exit_code(), 3);
+    assert_eq!(result.outcome().exit_code(), 1);
+    assert_eq!(result.review_reason, Some("flip_inconsistent"));
     assert_eq!(mock.calls().len(), 2);
     assert!(
         cache
@@ -488,6 +489,7 @@ fn bidirectional_confirmation_and_needs_review() {
     })
     .unwrap();
     assert_eq!(result.decision, Decision::NeedsReview);
+    assert_eq!(result.review_reason, Some("low_confidence"));
     assert_eq!(mock.calls().len(), 2);
     assert!(
         cache
@@ -507,6 +509,7 @@ fn bidirectional_confirmation_and_needs_review() {
     })
     .unwrap();
     assert_eq!(result.decision, Decision::NeedsReview);
+    assert_eq!(result.review_reason, Some("missing_probability"));
     assert_eq!(result.primary_probability, None);
     assert_eq!(result.flip_probability, None);
 
@@ -735,7 +738,7 @@ fn errors_timeouts_and_unknown_responses_never_store_pass() {
     })
     .unwrap_err();
     assert!(matches!(error, EngineError::Unavailable(_)));
-    assert_eq!(error.exit_code(), 3);
+    assert_eq!(error.exit_code(), 2);
     assert!(cache.lookup(&key).unwrap().is_none());
     assert_eq!(mock.calls().len(), 1);
 
@@ -756,7 +759,7 @@ fn errors_timeouts_and_unknown_responses_never_store_pass() {
     })
     .unwrap_err();
     assert!(matches!(error, EngineError::InvalidResponse(_)));
-    assert_eq!(error.exit_code(), 3);
+    assert_eq!(error.exit_code(), 2);
     assert!(cache.lookup(&key).unwrap().is_none());
 
     for (response, config_error) in [
@@ -809,7 +812,7 @@ fn errors_timeouts_and_unknown_responses_never_store_pass() {
                 ),
                 "{error:?}"
             );
-            assert_eq!(error.exit_code(), 3);
+            assert_eq!(error.exit_code(), 2);
         }
         assert!(cache.lookup(&key).unwrap().is_none());
     }
@@ -862,7 +865,7 @@ fn corrupt_cache_fails_before_backend_construction() {
     })
     .unwrap_err();
     assert!(matches!(error, EngineError::Cache(_)));
-    assert_eq!(error.exit_code(), 3);
+    assert_eq!(error.exit_code(), 2);
     assert_eq!(constructed.load(Ordering::SeqCst), 0);
 }
 
@@ -944,20 +947,20 @@ fn config_validation_threshold_and_transport_limits() {
 #[test]
 fn strict_exit_code_priority() {
     assert_eq!(exit_code(&[]), 0);
-    assert_eq!(exit_code(&[Outcome::Blocking, Outcome::NeedsReview]), 3);
+    assert_eq!(exit_code(&[Outcome::Blocking, Outcome::NeedsReview]), 1);
     assert_eq!(exit_code(&[Outcome::Pass, Outcome::Exempted,]), 0);
     assert_eq!(exit_code(&[Outcome::Blocking]), 1);
     assert_eq!(exit_code(&[Outcome::Pass, Outcome::Blocking]), 1);
     assert_eq!(
         exit_code(&[Outcome::Blocking, Outcome::Unavailable("down".into())]),
-        3
+        2
     );
     assert_eq!(
         exit_code(&[
             Outcome::Blocking,
             Outcome::InsufficientCoverage("partial".into()),
         ]),
-        3
+        2
     );
     assert_eq!(
         exit_code(&[
@@ -986,10 +989,10 @@ fn strict_exit_code_priority() {
     for (error, expected) in [
         (EngineError::Config("c".into()), 2),
         (EngineError::Privacy("p".into()), 2),
-        (EngineError::Unavailable("u".into()), 3),
-        (EngineError::InsufficientCoverage("i".into()), 3),
-        (EngineError::InvalidResponse("r".into()), 3),
-        (EngineError::Cache("d".into()), 3),
+        (EngineError::Unavailable("u".into()), 2),
+        (EngineError::InsufficientCoverage("i".into()), 2),
+        (EngineError::InvalidResponse("r".into()), 2),
+        (EngineError::Cache("d".into()), 2),
     ] {
         assert_eq!(error.exit_code(), expected, "{error:?}");
         assert_eq!(error.outcome().exit_code(), expected);
@@ -997,7 +1000,7 @@ fn strict_exit_code_priority() {
 
     for (disposition, expected) in [
         (Disposition::Pass, 0),
-        (Disposition::NeedsReview, 3),
+        (Disposition::NeedsReview, 1),
         (Disposition::Exempted, 0),
         (Disposition::Blocking, 1),
     ] {

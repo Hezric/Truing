@@ -1023,6 +1023,7 @@ pub enum ExtractKind {
     NoteFactResidual,
     MarkdownItems,
     MarkdownSections,
+    MarkdownOverview,
     Frontmatter,
 }
 
@@ -1033,6 +1034,7 @@ impl ExtractKind {
             Self::StructuredItems => "structured_items",
             Self::NoteFactResidual => "note_fact_residual",
             Self::MarkdownItems => "markdown_items",
+            Self::MarkdownOverview => "markdown_overview",
             Self::MarkdownSections => "markdown_sections",
             Self::Frontmatter => "frontmatter",
         }
@@ -1282,7 +1284,10 @@ fn yaml_items(text: &str, notes: bool) -> Result<Vec<Part>, String> {
     }
     Ok(parts)
 }
-fn markdown_parts(text: &str, sections: bool, frontmatter: bool) -> Result<Vec<Part>, String> {
+fn markdown_parts(text: &str, kind: ExtractKind) -> Result<Vec<Part>, String> {
+    let frontmatter = kind == ExtractKind::Frontmatter;
+    let sections = kind == ExtractKind::MarkdownSections;
+    let mut headings = 0;
     use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
     let starts: Vec<_> = text.match_indices('\n').map(|(i, _)| i).collect();
     let part = |start: usize, end: usize, key: &str| Part {
@@ -1303,6 +1308,13 @@ fn markdown_parts(text: &str, sections: bool, frontmatter: bool) -> Result<Vec<P
                 return Ok(vec![part(span.start, span.end, "")]);
             }
             Event::Start(Tag::Heading { .. }) if depth == 0 && !frontmatter => {
+                if kind == ExtractKind::MarkdownOverview {
+                    headings += 1;
+                    if headings == 3 {
+                        return Ok(vec![part(0, span.start, "")]);
+                    }
+                    continue;
+                }
                 if sections && span.start > start {
                     parts.push(part(start, span.start, ""));
                 }
@@ -1310,7 +1322,7 @@ fn markdown_parts(text: &str, sections: bool, frontmatter: bool) -> Result<Vec<P
                 heading = text[span].trim_end();
             }
             Event::Start(Tag::Item) => {
-                if depth == 0 && !sections && !frontmatter {
+                if depth == 0 && kind == ExtractKind::MarkdownItems {
                     parts.push(part(span.start, span.end, heading));
                 }
                 depth += 1;
@@ -1322,7 +1334,7 @@ fn markdown_parts(text: &str, sections: bool, frontmatter: bool) -> Result<Vec<P
     if frontmatter && text.lines().next().is_some_and(|line| line.trim() == "---") {
         return Err("unclosed frontmatter".into());
     }
-    if sections {
+    if sections || kind == ExtractKind::MarkdownOverview {
         parts.push(part(start, text.len(), ""));
     }
     Ok(parts)
@@ -1336,9 +1348,10 @@ fn parts_for(kind: ExtractKind, text: &str) -> Result<Vec<Part>, String> {
         }]),
         ExtractKind::StructuredItems => yaml_items(text, false),
         ExtractKind::NoteFactResidual => yaml_items(text, true),
-        ExtractKind::MarkdownItems => markdown_parts(text, false, false),
-        ExtractKind::MarkdownSections => markdown_parts(text, true, false),
-        ExtractKind::Frontmatter => markdown_parts(text, false, true),
+        ExtractKind::MarkdownItems
+        | ExtractKind::MarkdownSections
+        | ExtractKind::MarkdownOverview
+        | ExtractKind::Frontmatter => markdown_parts(text, kind),
     }
 }
 
@@ -1381,7 +1394,23 @@ pub fn extract_pieces(
             return Err("item context too large".to_string());
         }
         prescan_text(&part.body)?;
-        for chunk in chunk_text_with_lines(&part.body, budget - char_len(&prefix), part.line - 1) {
+        let chunks = if matches!(
+            kind,
+            ExtractKind::MarkdownSections | ExtractKind::MarkdownOverview
+        ) && !part.body.trim().is_empty()
+            && char_len(&part.body) <= budget
+        {
+            vec![TextChunk {
+                start_line: part.line,
+                end_line: part.line + part.body.lines().count() - 1,
+                content: part.body,
+            }]
+        } else if kind == ExtractKind::MarkdownOverview && char_len(&part.body) > budget {
+            return Err("markdown overview exceeds context budget".into());
+        } else {
+            chunk_text_with_lines(&part.body, budget - char_len(&prefix), part.line - 1)
+        };
+        for chunk in chunks {
             let state = format!("{prefix}{}", chunk.content);
             prescan_text(&state)?;
             pieces.push(Piece {

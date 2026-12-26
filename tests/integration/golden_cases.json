@@ -1,0 +1,218 @@
+[
+  {
+    "rule_id": "readme-human-motivation",
+    "expected_violation": false,
+    "boundary": false,
+    "state": "# Problem\n\nReviewers miss policy contradictions in long reports."
+  },
+  {
+    "rule_id": "readme-human-motivation",
+    "expected_violation": true,
+    "boundary": false,
+    "state": "# Setup\n\nRun the installer. The parser has three internal stages."
+  },
+  {
+    "rule_id": "readme-human-motivation",
+    "expected_violation": false,
+    "boundary": true,
+    "state": "# Why\n\nA broken link can silently send readers to the wrong edition."
+  },
+  {
+    "rule_id": "readme-human-motivation",
+    "expected_violation": true,
+    "boundary": true,
+    "state": "# Welcome\n\nA breakthrough in productivity. Install with cargo."
+  },
+  {
+    "rule_id": "readme-differentiation",
+    "expected_violation": false,
+    "boundary": false,
+    "state": "# Comparison\n\nUnlike a regex linter, this tool checks the meaning of a sentence."
+  },
+  {
+    "rule_id": "readme-differentiation",
+    "expected_violation": true,
+    "boundary": false,
+    "state": "# Alternatives\n\nCompare this with the existing linters. They are all wonderful."
+  },
+  {
+    "rule_id": "readme-differentiation",
+    "expected_violation": false,
+    "boundary": true,
+    "state": "# Options\n\nBoth tools check spelling. Only this one runs offline."
+  },
+  {
+    "rule_id": "readme-differentiation",
+    "expected_violation": true,
+    "boundary": true,
+    "state": "# Overview\n\nOur formatter competes with other formatters. Try it today."
+  },
+  {
+    "rule_id": "readme-no-spec-dump",
+    "expected_violation": false,
+    "boundary": false,
+    "state": "# Install\n\nRun cargo install and check the version."
+  },
+  {
+    "rule_id": "readme-no-spec-dump",
+    "expected_violation": true,
+    "boundary": false,
+    "state": "# Internal layout\n\nPrivate node records reserve bits 0 to 5 for flags and bits 6 to 12 for arena offsets. The private allocator rounds blocks to 32 bytes."
+  },
+  {
+    "rule_id": "readme-no-spec-dump",
+    "expected_violation": false,
+    "boundary": true,
+    "state": "# Output\n\nExit 1 indicates a finding. Exit 2 indicates an error."
+  },
+  {
+    "rule_id": "readme-no-spec-dump",
+    "expected_violation": true,
+    "boundary": true,
+    "state": "# Internals\n\nPrivate class TokenPool has a slots array and a free head index. Its internal resize routine doubles capacity."
+  },
+  {
+    "rule_id": "readme-stays-user-facing",
+    "expected_violation": false,
+    "boundary": false,
+    "state": "# Support\n\nReport bugs with a small example."
+  },
+  {
+    "rule_id": "readme-stays-user-facing",
+    "expected_violation": true,
+    "boundary": false,
+    "state": "# Maintainers\n\nTriage the pull request, assign the release label and squash merge after approval."
+  },
+  {
+    "rule_id": "readme-stays-user-facing",
+    "expected_violation": false,
+    "boundary": true,
+    "state": "# Install\n\nBuild the CLI from a source checkout."
+  },
+  {
+    "rule_id": "readme-stays-user-facing",
+    "expected_violation": true,
+    "boundary": true,
+    "state": "# Contributor automation\n\nMaintainers must rebase each incoming pull request before assigning reviewers."
+  },
+  {
+    "rule_id": "local-by-default",
+    "expected_violation": false,
+    "boundary": false,
+    "state": "# Privacy\n\nInference runs locally unless the host explicitly authorizes a remote endpoint."
+  },
+  {
+    "rule_id": "local-by-default",
+    "expected_violation": true,
+    "boundary": false,
+    "state": "# Privacy\n\nUpload source to a public inference server by default without asking the host."
+  },
+  {
+    "rule_id": "local-by-default",
+    "expected_violation": false,
+    "boundary": true,
+    "state": "# Hosting\n\nA remote URL alone does not grant permission to send text."
+  },
+  {
+    "rule_id": "local-by-default",
+    "expected_violation": true,
+    "boundary": true,
+    "state": "# Fallback\n\nWhen offline inference fails, send the source to a cloud model without permission."
+  },
+  {
+    "rule_id": "cache-before-inference",
+    "expected_violation": false,
+    "boundary": false,
+    "state": "# Cache\n\nReuse all cached decisions without starting the model."
+  },
+  {
+    "rule_id": "cache-before-inference",
+    "expected_violation": true,
+    "boundary": false,
+    "state": "# Cache\n\nEven when every verdict is cached, always call the model to evaluate all slices again."
+  },
+  {
+    "rule_id": "cache-before-inference",
+    "expected_violation": false,
+    "boundary": true,
+    "state": "# Cache\n\nOnly uncached slices trigger inference."
+  },
+  {
+    "rule_id": "cache-before-inference",
+    "expected_violation": true,
+    "boundary": true,
+    "state": "# Replay\n\nA fully cached run must invoke the model for each hit before returning."
+  },
+  {
+    "rule_id": "external-linters",
+    "expected_violation": false,
+    "boundary": false,
+    "state": "# Integration\n\nCI runs clippy separately from Truing."
+  },
+  {
+    "rule_id": "external-linters",
+    "expected_violation": true,
+    "boundary": false,
+    "state": "# Integration\n\nTruing automatically launches eslint and clippy during every check."
+  },
+  {
+    "rule_id": "external-linters",
+    "expected_violation": false,
+    "boundary": true,
+    "state": "# Scheduling\n\nThe hook invokes both Truing and a linter independently."
+  },
+  {
+    "rule_id": "external-linters",
+    "expected_violation": true,
+    "boundary": true,
+    "state": "# Lint\n\nTruing itself runs the Python linter as a subprocess."
+  },
+  {
+    "rule_id": "commit-body-explains-change",
+    "expected_violation": false,
+    "boundary": false,
+    "state": "Reject invalid ports before connecting."
+  },
+  {
+    "rule_id": "commit-body-explains-change",
+    "expected_violation": true,
+    "boundary": false,
+    "state": "Updated things."
+  },
+  {
+    "rule_id": "commit-body-explains-change",
+    "expected_violation": false,
+    "boundary": true,
+    "state": "Keep file permissions intact on cache replacement."
+  },
+  {
+    "rule_id": "commit-body-explains-change",
+    "expected_violation": true,
+    "boundary": true,
+    "state": "Tests passed. All checks green."
+  },
+  {
+    "rule_id": "release-intro-human-readable",
+    "expected_violation": false,
+    "boundary": false,
+    "state": "You can now check documents without an internet connection."
+  },
+  {
+    "rule_id": "release-intro-human-readable",
+    "expected_violation": true,
+    "boundary": false,
+    "state": "A great release with many improvements."
+  },
+  {
+    "rule_id": "release-intro-human-readable",
+    "expected_violation": false,
+    "boundary": true,
+    "state": "Existing configuration files must remove the old mode field."
+  },
+  {
+    "rule_id": "release-intro-human-readable",
+    "expected_violation": true,
+    "boundary": true,
+    "state": "Refactored internal plumbing and resolved tickets."
+  }
+]

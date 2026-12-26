@@ -156,6 +156,7 @@
         "note_fact_residual",
         "markdown_items",
         "markdown_sections",
+        "markdown_overview",
         "frontmatter"
       ]
     },
