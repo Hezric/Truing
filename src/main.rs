@@ -23,6 +23,8 @@ enum Command {
     Validate(Project),
     /// Evaluate selected text using the host policy (local by default).
     Run(Run),
+    /// Score every declared golden case without cached decisions or exemptions.
+    Bench(Run),
     /// Measure accuracy, coverage and Brier score from a JSON array of gold cases.
     Eval { gold: PathBuf },
     /// Show active rules and cache configuration without contacting a server.
@@ -120,6 +122,84 @@ impl Run {
         Ok(DecisionBackend::new(config, transport.clone())?.with_policy(Arc::clone(policy)))
     }
 }
+fn metrics(cases: &[GoldCase], elapsed: std::time::Duration) -> Result<Value, EngineError> {
+    let s = CalibrationStats::from_gold(cases)?;
+    let tp = s.true_positive as f64;
+    Ok(json!({
+        "matched": s.true_positive + s.true_negative,
+        "mismatched": s.false_positive + s.false_negative,
+        "needs_review": s.needs_review,
+        "precision": (s.confirmed_violation > 0).then(|| tp / s.confirmed_violation as f64),
+        "recall": tp / (s.true_positive + s.false_negative + s.review_on_violation) as f64,
+        "avg_latency_ms": elapsed.as_secs_f64() * 1000.0 / s.total as f64,
+    }))
+}
+
+fn benchmark<B: DecisionClient>(
+    rules: &[rules::RuleSpec],
+    cases: Vec<rules::GoldenCase>,
+    backend: impl Fn() -> Result<B, EngineError>,
+) -> Result<(u8, Value), EngineError> {
+    let mut scores = Vec::with_capacity(cases.len());
+    let mut elapsed = std::time::Duration::ZERO;
+    let mut reports = vec![];
+    let mut failures = vec![];
+    let profile = Profile {
+        model_sha256: [0; 32],
+        revision: "bench",
+    };
+    for spec in rules {
+        let start = scores.len();
+        let before = elapsed;
+        let rule = spec.to_rule();
+        for (index, case) in cases
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.rule_id == spec.id)
+        {
+            let slice = Slice {
+                path: String::new(),
+                line: index + 1,
+                state: case.state.clone(),
+            };
+            let clock = std::time::Instant::now();
+            let actual = evaluate_with_cache(
+                &profile,
+                &rule,
+                &slice,
+                spec.min_confidence,
+                None,
+                &mut HashMap::new(),
+                &backend,
+            )?
+            .decision;
+            elapsed += clock.elapsed();
+            if actual == Decision::NeedsReview
+                || (actual == Decision::Violation) != case.expected_violation
+            {
+                failures.push(json!({"case":index+1,"rule_id":spec.id,"actual":actual}));
+            }
+            scores.push(GoldCase {
+                expected: if case.expected_violation {
+                    truing::Verdict::Violation
+                } else {
+                    truing::Verdict::Pass
+                },
+                actual,
+                probability: None,
+            });
+        }
+        let mut report = metrics(&scores[start..], elapsed - before)?;
+        report["rule_id"] = json!(spec.id);
+        reports.push(report);
+    }
+    Ok((
+        u8::from(!failures.is_empty()),
+        json!({"version":SCHEMA_VERSION,
+        "overall":metrics(&scores,elapsed)?,"rules":reports,"failures":failures}),
+    ))
+}
+
 fn execute(cmd: &Command, home: &Path, cwd: &Path) -> Result<(u8, Value), EngineError> {
     let mut policy = Policy::load(home)?;
     let project = match cmd {
@@ -137,7 +217,7 @@ fn execute(cmd: &Command, home: &Path, cwd: &Path) -> Result<(u8, Value), Engine
             ));
         }
         Command::Validate(p) | Command::Status(p) => p,
-        Command::Run(run) => &run.project,
+        Command::Run(run) | Command::Bench(run) => &run.project,
     };
     let project_path = if project.path.is_absolute() {
         project.path.clone()
@@ -149,7 +229,7 @@ fn execute(cmd: &Command, home: &Path, cwd: &Path) -> Result<(u8, Value), Engine
     let mut endpoint = String::new();
     let mut transport = UreqTransport::default();
     let mut cache_path = None;
-    if let Command::Run(run) = cmd {
+    if let Command::Run(run) | Command::Bench(run) = cmd {
         endpoint = run.endpoint(&policy)?;
         transport = UreqTransport::for_project(&policy, &root, &endpoint)?;
         if endpoint == GITHUB_MODELS_ENDPOINT && !matches!(run.backend, Backend::GithubModels) {
@@ -165,7 +245,9 @@ fn execute(cmd: &Command, home: &Path, cwd: &Path) -> Result<(u8, Value), Engine
             ));
         }
         policy.check_digest(run.model_sha256.as_deref())?;
-        if !run.no_state && (policy.model_sha256.is_some() || policy.expected_fingerprint.is_some())
+        if matches!(cmd, Command::Run(_))
+            && !run.no_state
+            && (policy.model_sha256.is_some() || policy.expected_fingerprint.is_some())
         {
             let path = match &run.cache_dir {
                 Some(dir) if dir.is_absolute() => dir.clone(),
@@ -177,24 +259,54 @@ fn execute(cmd: &Command, home: &Path, cwd: &Path) -> Result<(u8, Value), Engine
     }
     let policy = Arc::new(policy);
     let config = load_config(&root).map_err(EngineError::Config)?;
-    let rubric = load_rubric(
-        &root,
-        project.rubric.as_deref().or(config.rubric.as_deref()),
-    )
-    .map_err(EngineError::Config)?;
-    let Command::Run(run) = cmd else {
+    let mut rubric = load_rubric(&root, config.rubric.as_deref()).map_err(EngineError::Config)?;
+    let mut selected = 0..rubric.rules.len();
+    let requested = project
+        .rubric
+        .as_deref()
+        .map(|p| resolve_repo_file(&root, p))
+        .transpose()
+        .map_err(EngineError::Privacy)?;
+    let mut found = requested.is_none() || requested == rubric.path;
+    for path in &config.additional_rubrics {
+        let extra = load_rubric(&root, Some(path)).map_err(EngineError::Config)?;
+        let start = rubric.rules.len();
+        rubric.rules.extend(extra.rules);
+        if requested == extra.path {
+            selected = start..rubric.rules.len();
+            found = true;
+        }
+    }
+    if !found {
+        return Err(EngineError::Config(
+            "declare --rubric in truing.yaml".into(),
+        ));
+    }
+    let cases = rules::load_golden(&root, &config.golden_cases, &rubric.rules)
+        .map_err(EngineError::Config)?;
+    let (Command::Run(run) | Command::Bench(run)) = cmd else {
         return Ok((
             0,
-            json!({"version":SCHEMA_VERSION,"rules":rubric.rules.iter().map(|r|json!({"id":r.id,"rule_sha":r.rule_sha,"expired_exemptions":r.expired_exemptions(rules::today_utc()).len()})).collect::<Vec<_>>(),"persistent_cache":policy.model_sha256.is_some()||policy.expected_fingerprint.is_some()}),
+            json!({"version":SCHEMA_VERSION,"rules":rubric.rules[selected].iter().map(|r|json!({"id":r.id,"rule_sha":r.rule_sha,"expired_exemptions":r.expired_exemptions(rules::today_utc()).len()})).collect::<Vec<_>>(),"persistent_cache":policy.model_sha256.is_some()||policy.expected_fingerprint.is_some()}),
         ));
     };
     if !matches!(run.backend, Backend::Systemone) && run.model.trim().is_empty() {
         return Err(EngineError::Config("--model is required for chat".into()));
     }
+    if matches!(cmd, Command::Bench(_)) {
+        if project.rubric.is_some() || run.cache_dir.is_some() {
+            return Err(EngineError::Config(
+                "bench always scores all rubrics without a cache".into(),
+            ));
+        }
+        return benchmark(&rubric.rules, cases, || {
+            run.backend(&endpoint, &policy, &transport)
+        });
+    }
     let mut jobs = vec![];
     let mut outcomes = vec![];
     // No source leaves the process before all selectors have passed privacy checks.
-    for spec in &rubric.rules {
+    for spec in &rubric.rules[selected] {
         let (pieces, stats) = spec.collect(&root, None).map_err(EngineError::Privacy)?;
         if stats.blocked != 0 {
             return Err(EngineError::Privacy(format!(
@@ -323,6 +435,27 @@ mod tests {
     use super::*;
     use std::{thread, time::Duration};
     use tiny_http::{Response, Server};
+    #[test]
+    fn reviews_reduce_recall_and_precision_uses_only_predicted_violations() {
+        use truing::Verdict::{Pass, Violation};
+        let cases = [
+            (Violation, Decision::Violation),
+            (Pass, Decision::Violation),
+            (Violation, Decision::Pass),
+            (Violation, Decision::NeedsReview),
+        ]
+        .map(|(expected, actual)| GoldCase {
+            expected,
+            actual,
+            probability: None,
+        });
+        let report = metrics(&cases, Duration::from_millis(10)).unwrap();
+        assert_eq!(report["precision"], 0.5);
+        assert_eq!(report["recall"], 1.0 / 3.0);
+        assert_eq!(report["avg_latency_ms"], 2.5);
+        assert!(metrics(&cases[2..], Duration::ZERO).unwrap()["precision"].is_null());
+    }
+
     fn run(home: &Path, root: &Path, extra: &[&str]) -> Result<(u8, Value), EngineError> {
         let cmd = Cli::parse_from(
             ["truing", "run", root.to_str().unwrap()]
@@ -379,6 +512,12 @@ mod tests {
         let repo = tempfile::tempdir().unwrap();
         let root = repo.path();
         let home = home.path();
+        fs::write(
+            root.join("truing.yaml"),
+            "schema_version: 1\ngolden_cases: cases.json\n",
+        )
+        .unwrap();
+        fs::write(root.join("cases.json"),r#"[{"rule_id":"tone","state":"Good","expected_violation":false},{"rule_id":"tone","state":"Bad","expected_violation":true}]"#).unwrap();
         fs::write(root.join("a.md"), "Sample paragraph.").unwrap();
         fs::write(root.join("rubric.yaml"),"schema_version: 1\nrules:\n  - id: tone\n    selector: {paths: [a.md], extract: whole_file}\n    primitive: noul\n    instructions: Does the paragraph contain an insult?\n    flip: true\n").unwrap();
         let server = Server::http("127.0.0.1:0").unwrap();

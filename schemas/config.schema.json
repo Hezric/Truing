@@ -14,10 +14,21 @@
         "string",
         "null"
       ]
+    },
+    "additional_rubrics": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "default": []
+    },
+    "golden_cases": {
+      "type": "string"
     }
   },
   "additionalProperties": false,
   "required": [
-    "schema_version"
+    "schema_version",
+    "golden_cases"
   ]
 }

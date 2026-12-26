@@ -953,25 +953,73 @@ pub struct Config {
     #[schemars(range(min = 1, max = 1))]
     pub schema_version: u32,
     pub rubric: Option<PathBuf>,
+    #[serde(default)]
+    pub additional_rubrics: Vec<PathBuf>,
+    pub golden_cases: PathBuf,
 }
 
 pub fn load_config(root: &Path) -> Result<Config, String> {
     let path = resolve_repo_file(root, Path::new("truing.yaml"))?;
-    if !path.try_exists().map_err(|e| e.to_string())? {
-        return Ok(Config {
-            schema_version: SCHEMA_VERSION,
-            rubric: None,
-        });
-    }
-    let raw = fs::read_to_string(path).map_err(|e| e.to_string())?;
-    let config: Config = oneyaml::from_str(&raw).map_err(|_| "invalid configuration")?;
+    let raw = fs::read_to_string(path).map_err(|_| "cannot read required truing.yaml")?;
+    let config: Config =
+        oneyaml::from_str(&raw).map_err(|_| "invalid truing.yaml (golden_cases is required)")?;
     if config.schema_version != SCHEMA_VERSION
         || config
             .rubric
-            .as_ref()
-            .is_some_and(|p| !is_relative_selector_path(&p.to_string_lossy()))
+            .iter()
+            .chain(&config.additional_rubrics)
+            .chain([&config.golden_cases])
+            .any(|p| {
+                !is_relative_selector_path(&p.to_string_lossy())
+                    || p.to_string_lossy().contains(':')
+            })
     {
-        return Err("invalid version or rubric path".into());
+        return Err("invalid version or project-relative path".into());
     }
     Ok(config)
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct GoldenCase {
+    pub rule_id: String,
+    pub expected_violation: bool,
+    #[serde(default)]
+    pub boundary: bool,
+    pub state: String,
+}
+
+pub fn load_golden(
+    root: &Path,
+    path: &Path,
+    rules: &[RuleSpec],
+) -> Result<Vec<GoldenCase>, String> {
+    let file = resolve_repo_file(root, path)?;
+    let data = fs::read(file).map_err(|_| "cannot read golden_cases")?;
+    let cases: Vec<GoldenCase> = serde_json::from_slice(&data)
+        .map_err(|e| format!("invalid golden_cases JSON at line {}", e.line()))?;
+    let mut coverage = std::collections::HashMap::new();
+    for rule in rules {
+        if coverage.insert(rule.id.as_str(), [false; 2]).is_some() {
+            return Err(format!("duplicate rule across rubrics: {}", rule.id));
+        }
+    }
+    for (index, case) in cases.iter().enumerate() {
+        let Some(pair) = coverage.get_mut(case.rule_id.as_str()) else {
+            return Err(format!("unknown rule in golden case {}", index + 1));
+        };
+        if case.state.trim().is_empty() || prescan_text(&case.state).is_err() {
+            return Err(format!("empty or protected golden case {}", index + 1));
+        }
+        pair[case.expected_violation as usize] = true;
+    }
+    for rule in rules {
+        if coverage[rule.id.as_str()] != [true; 2] {
+            return Err(format!(
+                "{} requires pass and violation golden cases",
+                rule.id
+            ));
+        }
+    }
+    Ok(cases)
 }

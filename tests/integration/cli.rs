@@ -23,9 +23,17 @@ rules:
     flip: true
 "#;
 
+const CASES: &str = r#"[{"rule_id":"tone","state":"Good","expected_violation":false},{"rule_id":"tone","state":"Bad","expected_violation":true}]"#;
+
 fn repo() -> TempDir {
     let root = tempfile::tempdir().unwrap();
     let dir = root.path();
+    fs::write(
+        dir.join("truing.yaml"),
+        "schema_version: 1\ngolden_cases: cases.json\n",
+    )
+    .unwrap();
+    fs::write(dir.join("cases.json"), CASES).unwrap();
     fs::write(dir.join("rubric.yaml"), RULE).unwrap();
     root
 }
@@ -256,6 +264,13 @@ fn local_base_is_append_only() {
         extra.replace("id: tone", "id: language") + &bindings,
     )
     .unwrap();
+    cli(&root, &["validate"], 2);
+    let both = format!(
+        "[{},{}]",
+        &CASES[1..CASES.len() - 1],
+        CASES[1..CASES.len() - 1].replace("tone", "language")
+    );
+    fs::write(root.path().join("cases.json"), both).unwrap();
     let output = report(cli(&root, &["status"], 0));
     assert_eq!(output["rules"][0]["expired_exemptions"], 1);
     assert_eq!(output["rules"][1]["id"], "language");
@@ -328,4 +343,102 @@ fn unavailable_backend_returns_two_without_a_partial_report() {
     rejector.join().unwrap();
     assert!(output.stdout.is_empty());
     assert!(!output.stderr.is_empty());
+}
+
+#[test]
+fn invalid_golden_sets_block_all_project_commands() {
+    let root = repo();
+    let dir = root.path();
+    let file = dir.join("cases.json");
+    let config = dir.join("truing.yaml");
+    let check = || {
+        for command in ["validate", "run", "bench", "status"] {
+            let output = cli(&root, &[command], 2);
+            assert!(output.stdout.is_empty());
+        }
+    };
+    fs::remove_file(&file).unwrap();
+    check();
+    for invalid in [
+        "[]".to_owned(),
+        "{".to_owned(),
+        CASES.replace("false", "true"),
+        CASES.replace("true", "false"),
+        CASES.replace("Good", " "),
+        CASES.replace("Bad", "password: Abcdefgh123456789"),
+        CASES.replace("true", "1"),
+        CASES.replace(
+            "]",
+            r#",{"rule_id":"orphan","state":"X","expected_violation":false}]"#,
+        ),
+    ] {
+        fs::write(&file, invalid).unwrap();
+        check();
+    }
+    fs::write(&file, CASES).unwrap();
+    fs::create_dir_all(dir.join("inventory/access")).unwrap();
+    fs::write(dir.join("inventory/access/cases.json"), CASES).unwrap();
+    for path in [
+        "inventory/access/cases.json",
+        "../cases.json",
+        file.to_str().unwrap(),
+    ] {
+        fs::write(
+            &config,
+            format!("schema_version: 1\ngolden_cases: '{path}'\n"),
+        )
+        .unwrap();
+        check();
+    }
+    fs::write(&config, "schema_version: 1\n").unwrap();
+    check();
+    fs::remove_file(config).unwrap();
+    check();
+}
+
+#[test]
+fn bench_scores_fresh_decisions_and_reports_reviews_separately() {
+    let root = repo();
+    let server = Server::http("127.0.0.1:0").unwrap();
+    let port = server.server_addr().to_ip().unwrap().port().to_string();
+    let worker = std::thread::spawn(move || {
+        for choice in [
+            "pass",
+            "violation",
+            "violation",
+            "violation",
+            "pass",
+            "pass",
+        ] {
+            let request = server
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap()
+                .unwrap();
+            request
+                .respond(Response::from_string(
+                    json!({"answers":{"tone":{"choice":choice,"probability":0.99}}}).to_string(),
+                ))
+                .unwrap();
+        }
+    });
+    for code in [0, 1] {
+        let result = report(cli(
+            &root,
+            &["bench", "--port", &port, "--format", "json"],
+            code,
+        ));
+        for row in [&result["overall"], &result["rules"][0]] {
+            assert_eq!(row["matched"], if code == 0 { 2 } else { 0 });
+            assert_eq!(row["mismatched"], code);
+            assert_eq!(row["needs_review"], code);
+            assert_eq!(row["recall"], if code == 0 { 1.0 } else { 0.0 });
+            assert!(row["avg_latency_ms"].is_number());
+        }
+        assert_eq!(
+            result["failures"].as_array().unwrap().len(),
+            2 * code as usize
+        );
+        assert!(!result.to_string().contains("Good"));
+    }
+    worker.join().unwrap();
 }

@@ -67,16 +67,33 @@ rules:
     flip: true
 ```
 
+Declare the golden set in [`truing.yaml`](schemas/config.schema.json). Commit a violation and a pass for every rule, including inherited rules. Keep the examples and add a synthetic reproduction whenever a decision goes wrong.
+
+```yaml
+schema_version: 1
+golden_cases: cases.json
+```
+
+Save these examples in `cases.json`.
+
+```json
+[
+  {"rule_id":"tone","state":"Please try again.","expected_violation":false},
+  {"rule_id":"tone","state":"You are an idiot.","expected_violation":true}
+]
+```
+
 Start a local model server that supports `/v1/systemone` on IPv4 loopback port 8080. Truing leaves model installation and startup to you. Both `validate` and `status` work offline.
 
 ```sh
 truing validate
 truing status
 truing run . --format json
+truing bench . --format json
 truing run --help
 ```
 
-Keep rules in the repository. Use `extends: rules/base.yaml` to append to one local rubric. Select a different entry file with [`truing.yaml`](schemas/config.schema.json) or `--rubric FILE`.
+Use `extends: rules/base.yaml` to inherit local rules. Select a delivery rubric listed in `additional_rubrics` with `run --rubric FILE`. Use `bench` to test the current model on every example across all rubrics. It reports JSON metrics per rule and overall, returning 0 for a perfect match, 1 for mistakes or reviews, and 2 for configuration or runtime errors.
 
 Remote inference sends selected text to a server. It requires both `allow_remote: true` and a pinned HTTPS endpoint in host policy. Protected loopback-only projects stay local.
 

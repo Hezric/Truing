@@ -1,0 +1,34 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Array_of_GoldenCase",
+  "type": "array",
+  "items": {
+    "$ref": "#/$defs/GoldenCase"
+  },
+  "$defs": {
+    "GoldenCase": {
+      "type": "object",
+      "properties": {
+        "rule_id": {
+          "type": "string"
+        },
+        "expected_violation": {
+          "type": "boolean"
+        },
+        "boundary": {
+          "type": "boolean",
+          "default": false
+        },
+        "state": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "rule_id",
+        "expected_violation",
+        "state"
+      ]
+    }
+  }
+}

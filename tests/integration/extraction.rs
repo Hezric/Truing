@@ -1064,6 +1064,27 @@ fn collect_repo_prunes_protected_dirs_blocks_secrets_and_counts_errors() {
 }
 
 #[test]
+fn only_explicit_delivery_patterns_select_local_inputs() {
+    let temp = TempDir::new();
+    for name in ["commit-a.md", "intro.md", "private.md"] {
+        temp.write(&format!(".local-state/truing/{name}"), "sample");
+    }
+    temp.write("nested/.local-state/truing/commit-x.md", "private");
+    let patterns = [
+        "**/*.md",
+        ".local-state/truing/*.md",
+        "**/.local-state/truing/commit*.md",
+    ]
+    .map(String::from);
+    assert!(selected_files(temp.root(), &patterns).unwrap().0.is_empty());
+    let mut mixed = patterns.to_vec();
+    mixed.push(".local-state/truing/commit*.md".into());
+    let files = selected_files(temp.root(), &mixed).unwrap().0;
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0].rel, ".local-state/truing/commit-a.md");
+}
+
+#[test]
 fn collect_repo_skips_verdict_state_file() {
     let temp = TempDir::new();
     temp.write("rubric.yaml", &choice_rubric(&["**/*.json"], ""));
@@ -1143,6 +1164,9 @@ fn access_cards_are_pruned_and_never_loaded_indirectly() {
     let link = root.join("alias");
     assert!(create_dir_link(&link, &target));
     for prefix in ["inventory/access", "./inventory/access", "alias"] {
+        let file = PathBuf::from(format!("{prefix}/cases.json"));
+        temp.write("inventory/access/cases.json", "[]");
+        assert!(truing::rules::load_golden(root, &file, &[]).is_err());
         let base = format!("schema_version: 1\nextends: {prefix}/base.yaml\n");
         assert!(load_fixture(root, &base).is_err());
         let extra =

@@ -214,5 +214,17 @@
     "expected_violation": true,
     "boundary": true,
     "state": "Refactored internal plumbing and resolved tickets."
+  },
+  {
+    "rule_id": "readme-differentiation",
+    "expected_violation": true,
+    "boundary": true,
+    "state": "# Spell checker\n\nFind spelling errors in English documents. Install the extension and click Check."
+  },
+  {
+    "rule_id": "readme-differentiation",
+    "expected_violation": false,
+    "boundary": true,
+    "state": "# Spell checker\n\nUnlike online spelling services, this extension checks documents entirely offline."
   }
 ]

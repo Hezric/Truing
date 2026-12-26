@@ -1488,11 +1488,18 @@ fn walk_selected(
             stats.parse_errors += 1;
             continue;
         };
-        if name == ".local-state" {
-            continue;
-        }
         let mut tails = Vec::new();
         for pattern in patterns {
+            // Never let a wildcard piggyback on a delivery selector into private state.
+            if name == ".local-state"
+                && !(directory == root
+                    && matches!(pattern,
+                [state, folder, file] if state.glob().glob() == ".local-state"
+                && folder.glob().glob() == "truing"
+                && matches!(file.glob().glob(), "commit*.md" | "intro*.md")))
+            {
+                continue;
+            }
             let mut pat = *pattern;
             if pat.first().is_some_and(|part| part.glob().glob() == "**") {
                 tails.push(*pattern);

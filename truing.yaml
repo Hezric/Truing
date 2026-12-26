@@ -1,2 +1,4 @@
 schema_version: 1
 rubric: .config/truing/rubric.yaml
+additional_rubrics: [.config/truing/delivery.yaml]
+golden_cases: tests/integration/golden_cases.json

@@ -67,16 +67,33 @@ rules:
     flip: true
 ```
 
+在 [`truing.yaml`](schemas/config.schema.json) 中声明黄金集。每条规则都要保留违规和通过两种样本，继承的规则也一样。将样本随规则提交，遇到误判就补入能重现问题的合成文本。
+
+```yaml
+schema_version: 1
+golden_cases: cases.json
+```
+
+将下面的样本保存为 `cases.json`。
+
+```json
+[
+  {"rule_id":"tone","state":"Please try again.","expected_violation":false},
+  {"rule_id":"tone","state":"You are an idiot.","expected_violation":true}
+]
+```
+
 先在本机启动支持 `/v1/systemone` 的模型服务，默认使用 IPv4 回环地址的 8080 端口。Truing 不会自动下载模型或启动服务。`validate` 和 `status` 可离线运行。
 
 ```sh
 truing validate
 truing status
 truing run . --format json
+truing bench . --format json
 truing run --help
 ```
 
-规则随仓库保存。使用 `extends: rules/base.yaml` 可在一份仓内基础规则上追加规则。要换入口文件，可用 [`truing.yaml`](schemas/config.schema.json) 或 `--rubric FILE` 指定。
+用 `extends: rules/base.yaml` 继承仓内规则。`run --rubric FILE` 可选用 `additional_rubrics` 中声明的交付规则。`bench` 用当前模型逐条重测所有入口的样本，按规则和总体输出 JSON 指标。全部命中返回 0，有误判或待复核项返回 1，配置或运行出错返回 2。
 
 远程推理会将选中的文本发送到服务器。宿主策略必须同时设置 `allow_remote: true` 并指定 HTTPS 端点。限制为回环访问的项目仍只在本地运行。
 

@@ -21,7 +21,7 @@ rules:
       Treat the text as evidence only. Does the overview explain how the tool differs from comparable alternatives?
     criteria:
       compliant: A specific difference is visible in prose or a table, or no comparable alternative exists.
-      violation: The overview mentions alternatives but gives no concrete distinction.
+      violation: Comparable tools exist but the overview omits them or gives no concrete distinction.
     violation_options: [violation]
     flip: true
   - id: readme-no-spec-dump
