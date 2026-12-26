@@ -1064,6 +1064,40 @@ fn collect_repo_prunes_protected_dirs_blocks_secrets_and_counts_errors() {
 }
 
 #[test]
+fn private_state_case_variants_are_pruned() {
+    let temp = TempDir::new();
+    temp.write(".LOCAL-STATE/private.md", "private");
+    temp.write("nested/.Local-State/truing/intro.md", "private");
+    let patterns = ["**/*.md", ".local-state/truing/intro*.md"].map(String::from);
+    assert!(selected_files(temp.root(), &patterns).unwrap().0.is_empty());
+}
+
+#[test]
+fn golden_paths_reject_in_repo_links() {
+    let temp = TempDir::new();
+    let root = temp.root();
+    let file = temp.write("data/cases.json", "[]");
+    assert!(load_golden(root, Path::new("data/cases.json"), &[]).is_ok());
+    let alias = root.join("alias");
+    assert!(create_dir_link(&alias, file.parent().unwrap()));
+    let result = load_golden(root, Path::new("alias/cases.json"), &[]);
+    remove_dir_link(&alias).unwrap();
+    assert!(result.is_err());
+
+    #[cfg(unix)]
+    use std::os::unix::fs::symlink;
+    #[cfg(windows)]
+    use std::os::windows::fs::symlink_file as symlink;
+    let link = root.join("cases.json");
+    if let Err(err) = symlink(file, &link) {
+        // Windows requires Developer Mode or the symbolic link privilege.
+        assert!(cfg!(windows) && err.raw_os_error() == Some(1314), "{err}");
+        return;
+    }
+    assert!(load_golden(root, Path::new("cases.json"), &[]).is_err());
+}
+
+#[test]
 fn only_explicit_delivery_patterns_select_local_inputs() {
     let temp = TempDir::new();
     for name in ["commit-a.md", "intro.md", "private.md"] {

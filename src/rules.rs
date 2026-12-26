@@ -995,6 +995,12 @@ pub fn load_golden(
     rules: &[RuleSpec],
 ) -> Result<Vec<GoldenCase>, String> {
     let file = resolve_repo_file(root, path)?;
+    if path
+        .ancestors()
+        .any(|part| extract::is_reparse_or_symlink(&root.join(part)))
+    {
+        return Err("golden_cases must not traverse links".into());
+    }
     let data = fs::read(file).map_err(|_| "cannot read golden_cases")?;
     let cases: Vec<GoldenCase> = serde_json::from_slice(&data)
         .map_err(|e| format!("invalid golden_cases JSON at line {}", e.line()))?;

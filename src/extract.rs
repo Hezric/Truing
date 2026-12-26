@@ -1491,7 +1491,7 @@ fn walk_selected(
         let mut tails = Vec::new();
         for pattern in patterns {
             // Never let a wildcard piggyback on a delivery selector into private state.
-            if name == ".local-state"
+            if name.eq_ignore_ascii_case(".local-state")
                 && !(directory == root
                     && matches!(pattern,
                 [state, folder, file] if state.glob().glob() == ".local-state"
