@@ -159,13 +159,31 @@ impl RuleSpec {
         root: &Path,
         state_path: Option<&Path>,
     ) -> Result<(Vec<Piece>, ExtractStats), String> {
-        extract::collect_repo(
-            root,
-            &self.selector.paths,
+        let Some(pattern) = extract::delivery_pattern(&self.selector.paths) else {
+            return extract::collect_repo(
+                root,
+                &self.selector.paths,
+                self.selector.extract,
+                self.slice_budget,
+                state_path,
+            );
+        };
+        let home = crate::policy::account_home().map_err(|_| "cannot locate account profile")?;
+        let dir = extract::delivery_dir(&home, root)?;
+        if !dir.try_exists().map_err(|e| e.to_string())? {
+            return Ok(Default::default());
+        }
+        let (mut pieces, stats) = extract::collect_repo(
+            &dir,
+            &[pattern.into()],
             self.selector.extract,
             self.slice_budget,
             state_path,
-        )
+        )?;
+        for piece in &mut pieces {
+            piece.path.insert_str(0, "@delivery/");
+        }
+        Ok((pieces, stats))
     }
 
     /// Deterministic prefilter hook: returns a decision when the slice can be
@@ -431,7 +449,8 @@ fn compile(root: &Path, input: RuleFile, today: Date) -> Result<RuleSpec, String
         || !(0.5 < min_confidence && min_confidence <= 1.)
         || selector.paths.is_empty()
         || selector.paths.iter().any(|p| {
-            !is_relative_selector_path(p)
+            (p.starts_with("@delivery/") && extract::delivery_pattern(&selector.paths).is_none())
+                || !is_relative_selector_path(p)
                 || p.contains(['\\', ':'])
                 || p.split('/')
                     .any(|c| c.is_empty() || globset::Glob::new(c).is_err())

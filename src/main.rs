@@ -307,6 +307,11 @@ fn execute(cmd: &Command, home: &Path, cwd: &Path) -> Result<(u8, Value), Engine
     let mut outcomes = vec![];
     // No source leaves the process before all selectors have passed privacy checks.
     for spec in &rubric.rules[selected] {
+        if truing::extract::delivery_pattern(&spec.selector.paths).is_some() {
+            let dir = truing::extract::delivery_dir(&account_home()?, &root)
+                .map_err(EngineError::Privacy)?;
+            policy.check_endpoint(&dir, &endpoint)?;
+        }
         let (pieces, stats) = spec.collect(&root, None).map_err(EngineError::Privacy)?;
         if stats.blocked != 0 {
             return Err(EngineError::Privacy(format!(

@@ -2,7 +2,7 @@ schema_version: 1
 rules:
   - id: commit-body-explains-change
     selector:
-      paths: [".local-state/truing/commit*.md"]
+      paths: ["@delivery/commit*.md"]
       extract: whole_file
     primitive: choice
     instructions: |
@@ -17,7 +17,7 @@ rules:
   - id: release-intro-human-readable
     allow_empty: true
     selector:
-      paths: [".local-state/truing/intro*.md"]
+      paths: ["@delivery/intro*.md"]
       extract: whole_file
     primitive: choice
     instructions: |

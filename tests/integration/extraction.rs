@@ -1111,11 +1111,60 @@ fn only_explicit_delivery_patterns_select_local_inputs() {
     ]
     .map(String::from);
     assert!(selected_files(temp.root(), &patterns).unwrap().0.is_empty());
-    let mut mixed = patterns.to_vec();
-    mixed.push(".local-state/truing/commit*.md".into());
-    let files = selected_files(temp.root(), &mixed).unwrap().0;
-    assert_eq!(files.len(), 1);
-    assert_eq!(files[0].rel, ".local-state/truing/commit-a.md");
+    temp.write(".agent-state/private.md", "private");
+    temp.write(".local/state/truing/other/commit.md", "private");
+    let mixed = ["**/*.md", ".local-state/truing/commit*.md"].map(String::from);
+    assert!(selected_files(temp.root(), &mixed).unwrap().0.is_empty());
+    for paths in [
+        vec!["@delivery/*.md"],
+        vec!["@delivery/../commit*.md"],
+        vec!["@delivery/commit*.md", "**/*.md"],
+    ] {
+        let quoted: Vec<_> = paths.iter().map(|p| format!("{p:?}")).collect();
+        let paths: Vec<_> = quoted.iter().map(String::as_str).collect();
+        temp.write("rubric.yaml", &choice_rubric(&paths, ""));
+        assert!(load_rubric(temp.root(), None).is_err());
+    }
+}
+
+#[test]
+fn delivery_rejects_linked_state_ancestors() {
+    let home = TempDir::new();
+    let repo = TempDir::new();
+    let link = home.root().join(".local");
+    assert!(create_dir_link(&link, repo.root()));
+    assert_eq!(
+        delivery_dir(home.root(), repo.root()).unwrap_err(),
+        "path_escape"
+    );
+    remove_dir_link(&link).unwrap();
+}
+
+#[test]
+fn delivery_is_scoped_to_one_checkout_and_filename_family() {
+    let repo = TempDir::new();
+    let other = TempDir::new();
+    let home = truing::policy::account_home().unwrap();
+    let dir = delivery_dir(&home, repo.root()).unwrap();
+    fs::create_dir_all(dir.parent().unwrap()).unwrap();
+    let state = tempfile::Builder::new()
+        .prefix(dir.file_name().unwrap())
+        .rand_bytes(0)
+        .tempdir_in(dir.parent().unwrap())
+        .unwrap();
+    for name in ["commit-a.md", "intro.md", "private.md"] {
+        fs::write(state.path().join(name), "sample").unwrap();
+    }
+    for family in ["commit", "intro"] {
+        let pattern = format!("\"@delivery/{family}*.md\"");
+        repo.write("rubric.yaml", &choice_rubric(&[&pattern], ""));
+        let rule = &load_rubric(repo.root(), None).unwrap().rules[0];
+        assert!(rule.collect(other.root(), None).unwrap().0.is_empty());
+        let (pieces, stats) = rule.collect(repo.root(), None).unwrap();
+        assert_eq!(stats.files_seen, 1);
+        assert_eq!(pieces.len(), 1);
+        assert!(pieces[0].path.starts_with(&format!("@delivery/{family}")));
+    }
 }
 
 #[test]

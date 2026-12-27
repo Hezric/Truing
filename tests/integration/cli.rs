@@ -54,6 +54,28 @@ fn report(output: CliOutput) -> Value {
     serde_json::from_slice(&output.stdout).unwrap()
 }
 #[test]
+fn delivery_obeys_host_path_restrictions() {
+    let root = repo();
+    let dir = root.path().join(".test-home/.config/truing");
+    fs::create_dir_all(&dir).unwrap();
+    let state = truing::policy::account_home()
+        .unwrap()
+        .join(".local/state/truing");
+    fs::write(
+        dir.join("policy.yaml"),
+        json!({"schema_version":1,"deny_roots":[state]}).to_string(),
+    )
+    .unwrap();
+    fs::write(
+        root.path().join("rubric.yaml"),
+        RULE.replace("*.md", "@delivery/commit*.md"),
+    )
+    .unwrap();
+    let result = cli(&root, &["run", ".", "--no-state"], 2);
+    assert!(String::from_utf8_lossy(&result.stderr).contains("path denied by host policy"));
+}
+
+#[test]
 fn protected_selectors_fail_before_inference() {
     let root = repo();
     let access = root.path().join("inventory/access");
@@ -164,7 +186,7 @@ fn preflight_before_inference_and_cross_process_reuse() {
         "--model-sha256",
         &"a".repeat(64),
         "--cache-dir",
-        ".local-state",
+        ".test-home/.cache/truing",
         "--format",
         "json",
     ];

@@ -140,28 +140,6 @@ def parse(path):
     return text, Links(visible)
 
 
-def _local_state_ignored(root):
-    gitignore = root / ".gitignore"
-    if gitignore.is_file():
-        matched = False
-        for raw in gitignore.read_text(encoding="utf8", errors="ignore").splitlines():
-            line = raw.strip()
-            if not line or line.startswith("#"):
-                continue
-            if line in {".local-state", ".local-state/", "/.local-state", "/.local-state/"}:
-                matched = True
-            elif line.startswith("!") and ".local-state" in line:
-                matched = False
-        if matched:
-            return True
-    import subprocess
-
-    return (
-        subprocess.run(["git", "check-ignore", "-q", ".local-state/probe"], cwd=root).returncode
-        == 0
-    )
-
-
 def _git_tracked_files(root):
     index = root / ".git" / "index"
     if index.is_file():
@@ -220,12 +198,12 @@ def documents(root, package, private):
         dependabot(root / ".github/dependabot.yml")
         tracked_files = _git_tracked_files(root)
         if not private:
-            ignored = _local_state_ignored(root)
-            tracked_local = any(
-                name == ".local-state" or name.startswith(".local-state/")
-                for name in tracked_files
-            )
-            require(ignored and not tracked_local, privacy, ".local-state/")
+            for name in tracked_files:
+                require(
+                    not {".local-state", ".agent-state"}.intersection(name.lower().split("/")),
+                    privacy,
+                    name,
+                )
     docs = {p: parse(p) for p in readmes}
     for i, p in enumerate(readmes):
         text, links = docs[p]

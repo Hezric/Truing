@@ -1443,8 +1443,9 @@ impl Extractor for GenericExtractor {
 }
 
 pub(crate) fn is_reparse_or_symlink(path: &Path) -> bool {
-    let Ok(metadata) = fs::symlink_metadata(path) else {
-        return false;
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(e) => return e.kind() != std::io::ErrorKind::NotFound,
     };
     #[cfg(windows)]
     {
@@ -1488,18 +1489,17 @@ fn walk_selected(
             stats.parse_errors += 1;
             continue;
         };
+        if name.eq_ignore_ascii_case(".local-state")
+            || name.eq_ignore_ascii_case(".agent-state")
+            || (name.eq_ignore_ascii_case("state")
+                && directory
+                    .file_name()
+                    .is_some_and(|n| n.eq_ignore_ascii_case(".local")))
+        {
+            continue;
+        }
         let mut tails = Vec::new();
         for pattern in patterns {
-            // Never let a wildcard piggyback on a delivery selector into private state.
-            if name.eq_ignore_ascii_case(".local-state")
-                && !(directory == root
-                    && matches!(pattern,
-                [state, folder, file] if state.glob().glob() == ".local-state"
-                && folder.glob().glob() == "truing"
-                && matches!(file.glob().glob(), "commit*.md" | "intro*.md")))
-            {
-                continue;
-            }
             let mut pat = *pattern;
             if pat.first().is_some_and(|part| part.glob().glob() == "**") {
                 tails.push(*pattern);
@@ -1586,6 +1586,31 @@ fn walk_selected(
 pub struct SelectedFile {
     pub rel: String,
     pub path: PathBuf,
+}
+
+/// Only these complete selectors may switch from the checkout to account state.
+pub fn delivery_pattern(patterns: &[String]) -> Option<&str> {
+    let [path] = patterns else { return None };
+    match path.strip_prefix("@delivery/")? {
+        file @ ("commit*.md" | "intro*.md") => Some(file),
+        _ => None,
+    }
+}
+
+pub fn delivery_dir(home: &Path, root: &Path) -> Result<PathBuf, String> {
+    let root = safe_root(root)?;
+    let key = root.to_str().ok_or("non-UTF-8 project root")?;
+    #[cfg(windows)]
+    let key = key.strip_prefix(r"\\?\").unwrap_or(key).replace('\\', "/");
+    #[cfg(windows)]
+    let key = key.as_str();
+    let dir = home.join(".local/state/truing").join(sha256_text(key));
+    for part in dir.ancestors().collect::<Vec<_>>().into_iter().rev() {
+        if is_reparse_or_symlink(part) {
+            return Err("path_escape".into());
+        }
+    }
+    Ok(dir)
 }
 
 /// Match repository files for the rule selectors, applying pruning and privacy.
