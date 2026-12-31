@@ -185,7 +185,24 @@ def _git_tracked_files(root):
     ]
 
 
-def documents(root, package, private):
+def private_patterns():
+    terms = os.environ.get("PRODUCT_PRIVATE_TERMS", "").splitlines()
+    if os.name == "nt" and not os.environ.get("CI"):
+        terms.append(Path.home().name)
+    patterns = []
+    for term in filter(None, (t.strip() for t in terms)):
+        parts = list(filter(None, re.split(r"[\s_-]+", term)))
+        if parts:
+            variants = re.escape(term) + "|" + r"[\s_-]*".join(map(re.escape, parts))
+            boundary = r"[A-Za-z0-9_]"
+            pattern = r"(?:" + variants + ")"
+            if term.isascii():
+                pattern = "(?<!" + boundary + ")" + pattern + "(?!" + boundary + ")"
+            patterns.append(re.compile(pattern, re.I))
+    return patterns
+
+
+def documents(root, package, private, library=False):
     root = root.resolve()
     pair = "readme-bilingual-pair"
     offline = "offline-package-and-anchors"
@@ -196,7 +213,38 @@ def documents(root, package, private):
     tracked_files = None
     if not package:
         dependabot(root / ".github/dependabot.yml")
+        patterns = private_patterns() if not private else []
+        for entry in root.iterdir():
+            require(entry.name.casefold() not in {".agent-state", ".local-state"}, privacy, entry)
+        for path in ("AppData/Local", ".local/share/repos", "E:/Temp/git-worktrees"):
+            current = root
+            for part in path.split("/"):
+                if not current.is_dir() or current.is_symlink():
+                    break
+                current = next((p for p in current.iterdir() if p.name.casefold() == part.casefold()), None)
+                if current is None:
+                    break
+            else:
+                require(False, privacy, current)
         tracked_files = _git_tracked_files(root)
+        if not private:
+            tracked = tracked_files
+            require(
+                not any(Path(name).name == "verdicts.json" for name in tracked if name),
+                privacy, "verdicts.json",
+            )
+            for name in tracked if patterns else []:
+                path = root / name
+                if not name or not path.is_file() or path.is_symlink():
+                    continue
+                data = path.read_bytes()
+                if b"\0" in data:
+                    continue
+                try:
+                    text = data.decode("utf8")
+                except UnicodeDecodeError:
+                    continue
+                require(not any(pattern.search(text) for pattern in patterns), privacy, path)
         if not private:
             for name in tracked_files:
                 require(
@@ -207,6 +255,15 @@ def documents(root, package, private):
     docs = {p: parse(p) for p in readmes}
     for i, p in enumerate(readmes):
         text, links = docs[p]
+        if not library:
+            maintainer = (
+                r"(?im)\bRELEASE_KEYSTORE_\w*|^\s*#{1,6}\s*"
+                r"(?:release signing\b|\u53d1\u5e03\u7b7e\u540d|\u7b7e\u540d\u5bc6\u94a5)"
+                r"|\bapksigner\s+sign\b|\bkeytool\s+-gen(?:key|keypair)\b"
+                r"|\bsdkmanager\s+(?:['\"\w]|--install)"
+            )
+            require(not re.search(maintainer, text), "readme-no-maintainer-internals",
+                    f"{p}: move maintainer setup to CONTRIBUTING.md")
         other = readmes[1 - i]
         require(
             any(
@@ -350,6 +407,7 @@ if __name__ == "__main__":
         mode.add_argument("--release")
         mode.add_argument("--package", type=Path)
         parser.add_argument("--private", action="store_true")
+        parser.add_argument("--library", action="store_true")
         args = parser.parse_args()
         if args.message is not None:
             message(args.message)
@@ -359,4 +417,4 @@ if __name__ == "__main__":
         elif args.release:
             notes(args.release)
         else:
-            documents(args.package or Path.cwd(), bool(args.package), args.private)
+            documents(args.package or Path.cwd(), bool(args.package), args.private, args.library)

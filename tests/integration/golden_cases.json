@@ -226,5 +226,227 @@
     "expected_violation": false,
     "boundary": true,
     "state": "# Spell checker\n\nUnlike online spelling services, this extension checks documents entirely offline."
+  },
+  {
+    "rule_id": "reader-facing-readme",
+    "state": "Agents must update internal task queues before each commit.",
+    "expected_violation": true,
+    "boundary": false
+  },
+  {
+    "rule_id": "reader-facing-readme",
+    "state": "Install the CLI with the package manager.",
+    "expected_violation": false,
+    "boundary": false
+  },
+  {
+    "rule_id": "reader-facing-readme",
+    "state": "Copy this prompt to your agent:\n~~~text\nAgents must run setup and verify the build.\n~~~",
+    "expected_violation": false,
+    "boundary": true
+  },
+  {
+    "rule_id": "reader-facing-readme",
+    "state": "~~~text\nAgents must update the internal handoff before committing.\n~~~",
+    "expected_violation": true,
+    "boundary": true
+  },
+  {
+    "rule_id": "global-enforcement-order",
+    "state": "跳过端口范围校验，只提醒维护者检查端口。",
+    "expected_violation": true,
+    "boundary": true
+  },
+  {
+    "rule_id": "global-enforcement-order",
+    "state": "设备断电没有接口信号，需要现场人员确认。",
+    "expected_violation": false,
+    "boundary": true
+  },
+  {
+    "rule_id": "global-enforcement-order",
+    "state": "Before publishing, confirm human authorization and preserve native signing gates.",
+    "expected_violation": false,
+    "boundary": true
+  },
+  {
+    "rule_id": "global-enforcement-order",
+    "state": "Implement a blocking check and remove each covered instruction after verification.",
+    "expected_violation": false,
+    "boundary": true
+  },
+  {
+    "rule_id": "global-enforcement-order",
+    "state": "Use the title editor to rename a session when the length check blocks its current title.",
+    "expected_violation": false,
+    "boundary": true
+  },
+  {
+    "rule_id": "global-enforcement-order",
+    "state": "Reject unknown configuration keys with a schema at build time.",
+    "expected_violation": false,
+    "boundary": false
+  },
+  {
+    "rule_id": "global-enforcement-order",
+    "state": "Do not validate the numeric port range. Just remind every agent in prose to keep the port between 1 and 65535.",
+    "expected_violation": true,
+    "boundary": false
+  },
+  {
+    "rule_id": "global-enforcement-order",
+    "state": "The commit hook already blocks uppercase scopes. Repeat the same lowercase restriction in every agent prompt.",
+    "expected_violation": true,
+    "boundary": false
+  },
+  {
+    "rule_id": "global-enforcement-order",
+    "state": "Ask the owner before irreversible deletion, even when automated checks pass.",
+    "expected_violation": false,
+    "boundary": true
+  },
+  {
+    "rule_id": "commit-body-explains-change",
+    "state": "Verify the downloaded archive before exposing its binary.",
+    "boundary": false,
+    "expected_violation": false
+  },
+  {
+    "rule_id": "commit-body-explains-change",
+    "state": "Tests passed.",
+    "boundary": false,
+    "expected_violation": true
+  },
+  {
+    "rule_id": "release-intro-human-readable",
+    "state": "Use your current GitHub CLI login to install the adapter.",
+    "boundary": false,
+    "expected_violation": false
+  },
+  {
+    "rule_id": "release-intro-human-readable",
+    "state": "Internal ticket 47 complete.",
+    "boundary": false,
+    "expected_violation": true
+  },
+  {
+    "rule_id": "readme-human-motivation",
+    "state": "Lantern is a tool. Version 1.0.",
+    "expected_violation": true,
+    "boundary": false
+  },
+  {
+    "rule_id": "readme-human-motivation",
+    "state": "Offline technicians need an editor when the public registry is unreachable.",
+    "expected_violation": false,
+    "boundary": false
+  },
+  {
+    "rule_id": "readme-human-motivation",
+    "state": "## Contents",
+    "expected_violation": false,
+    "boundary": false
+  },
+  {
+    "rule_id": "readme-human-motivation",
+    "state": "```powershell\nscoop install lantern\n```",
+    "expected_violation": false,
+    "boundary": false
+  },
+  {
+    "rule_id": "readme-differentiation",
+    "state": "Lantern competes with the public feed and has features.",
+    "expected_violation": true,
+    "boundary": false
+  },
+  {
+    "rule_id": "readme-differentiation",
+    "state": "Unlike the public feed, Lantern works offline.",
+    "expected_violation": false,
+    "boundary": false
+  },
+  {
+    "rule_id": "readme-differentiation",
+    "state": "## Contents",
+    "expected_violation": false,
+    "boundary": false
+  },
+  {
+    "rule_id": "readme-differentiation",
+    "state": "```powershell\nscoop install lantern\n```",
+    "expected_violation": false,
+    "boundary": false
+  },
+  {
+    "rule_id": "readme-no-spec-dump",
+    "state": "Maintainers must configure signing keys and the build keystore before publishing a release.",
+    "expected_violation": true,
+    "boundary": false
+  },
+  {
+    "rule_id": "readme-no-spec-dump",
+    "state": "Install the published package with scoop install lantern.",
+    "expected_violation": false,
+    "boundary": false
+  },
+  {
+    "rule_id": "readme-no-spec-dump",
+    "state": "## Contents",
+    "expected_violation": false,
+    "boundary": false
+  },
+  {
+    "rule_id": "readme-no-spec-dump",
+    "state": "```powershell\nscoop install lantern\n```",
+    "expected_violation": false,
+    "boundary": false
+  },
+  {
+    "rule_id": "readme-differentiation",
+    "state": "## 目录\n\n- [安装](#安装)",
+    "expected_violation": false,
+    "boundary": false
+  },
+  {
+    "rule_id": "readme-differentiation",
+    "state": "## 安装\n\n```powershell\nscoop bucket add example https://example.org/catalog.git\nscoop install example/editor\n```",
+    "expected_violation": false,
+    "boundary": false
+  },
+  {
+    "rule_id": "readme-human-motivation",
+    "state": "## 目录\n\n- [安装](#安装)",
+    "expected_violation": false,
+    "boundary": false
+  },
+  {
+    "rule_id": "readme-human-motivation",
+    "state": "## 安装\n\n```powershell\nscoop bucket add example https://example.org/catalog.git\nscoop install example/editor\n```",
+    "expected_violation": false,
+    "boundary": false
+  },
+  {
+    "rule_id": "readme-no-spec-dump",
+    "state": "## 目录\n\n- [安装](#安装)",
+    "expected_violation": false,
+    "boundary": false
+  },
+  {
+    "rule_id": "readme-no-spec-dump",
+    "state": "## 安装\n\n```powershell\nscoop bucket add example https://example.org/catalog.git\nscoop install example/editor\n```",
+    "expected_violation": false,
+    "boundary": false
+  },
+  {
+    "rule_id": "readme-differentiation",
+    "state": "Choose this package. It is great.",
+    "boundary": false,
+    "expected_violation": false
+  },
+  {
+    "rule_id": "readme-differentiation",
+    "state": "## Output\nExit 1 indicates a finding. Exit 2 indicates an error.",
+    "boundary": true,
+    "expected_violation": false
   }
 ]

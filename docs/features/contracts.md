@@ -4,6 +4,40 @@
 
 The manual CPU benchmark measures this same store over pre-sliced synthetic text with the [Q4_K_M decision build](https://huggingface.co/waseigo/elephant-1-decision-GGUF/tree/6494b79c57cdac75edccf3661889975618175b3b) of [baselabs/elephant-1](https://huggingface.co/baselabs/elephant-1). Cold startup starts after asset verification. Warm startup restarts the process with local files. Token counts cover state text alone.
 
+## First check
+
+Create [`rubric.yaml`](../../schemas/rubric.schema.json) in your project. This example asks one question about each paragraph in the README.
+
+```yaml
+schema_version: 1
+rules:
+  - id: tone
+    selector:
+      paths: ["README.md"]
+      extract: whole_file
+    primitive: noul
+    instructions: Does this text insult the reader?
+    flip: true
+```
+
+### Benchmark examples
+
+The `golden_cases` field in [`truing.yaml`](../../schemas/config.schema.json) points to a JSON file with one passing example and one violation for every rule, including inherited rules.
+
+```yaml
+schema_version: 1
+golden_cases: cases.json
+```
+
+Save these examples in `cases.json`.
+
+```json
+[
+  {"rule_id":"tone","state":"Please try again.","expected_violation":false},
+  {"rule_id":"tone","state":"You are an idiot.","expected_violation":true}
+]
+```
+
 ## Local inputs
 
 The [rubric](../../schemas/rubric.schema.json) defaults to `rubric.yaml`. The required [`truing.yaml`](../../schemas/config.schema.json) may name a different repository-relative `rubric`. Declare other entry points under `additional_rubrics` and select one with `--rubric`. Rule IDs must be unique across entries. Selectors and choice sources resolve from the project root. Quote glob patterns. Every rule blocks on an unexempted violation. Each rule evaluates one predicate. Use English instructions and quote short literal terms. The CLI checks cross-field constraints, date limits, repository boundaries and predicate complexity beyond the structural schemas.

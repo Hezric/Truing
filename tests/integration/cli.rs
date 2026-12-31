@@ -335,6 +335,8 @@ fn repository_rules_cover_the_contract_and_keep_linters_external() {
             "local-by-default",
             "cache-before-inference",
             "external-linters",
+            "global-enforcement-order",
+            "reader-facing-readme",
         ]
     );
     for rule in rubric.rules {
