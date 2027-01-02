@@ -97,7 +97,7 @@ endpoint: http://127.0.0.1:8080
 expected_fingerprint: example-revision
 ```
 
-Set `gpu_utilization_limit` from 1 to 100 to cap sustained inference duty on a shared machine; it defaults to 100, which adds no delay. Truing leaves an idle gap after each model call proportional to the request time so repeated checks stay near the chosen share. This is request pacing: it uses no GPU-specific APIs, changes no clocks or power limits, and works with every backend. `truing status` reports the effective value.
+Set `gpu_utilization_limit` from 1 to 100 to target a sustained average inference duty on a shared machine; it defaults to 100, which adds no delay. Truing accumulates short bursts of model work and then leaves a rest gap proportional to that busy time so repeated checks stay near the chosen average without imposing a hardware ceiling. This is request pacing: it uses no GPU-specific APIs, changes no clocks or power limits, and works with every backend. `truing status` reports the effective value.
 
 Use absolute directory paths for `deny_roots` and `loopback_only_roots`. The CLI resolves directory links and applies each restriction to the entire requested tree if it overlaps a protected directory, including when invoked from a parent. Denials precede repository reads. The extractor always prunes `inventory/access/` at any depth during wildcard walks. Explicit selection, repository roots and file references inside that subtree are rejected, including resolved links, base rubrics and choice sources. Sibling paths remain available.
 
