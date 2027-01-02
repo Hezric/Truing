@@ -37,6 +37,8 @@ truing run . --format json
 truing bench . --format json
 ```
 
+写作时用 `truing run . --git-changed` 检查改动，提交前用 `truing run . --staged` 检查暂存内容。[报告里的检查范围](docs/features/contracts.md#run-scope)会注明本次是否自动改为全量检查。命中待复核缓存仍会阻断提交，追加 `--recheck-review` 可重新判定。
+
 JSON 报告不包含原文。退出码 `0` 表示通过，`1` 表示违规或待复核，`2` 表示配置或运行错误。
 
 - [模型设置、隐私和远程推理](docs/features/contracts.md#host-policy)

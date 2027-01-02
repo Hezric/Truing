@@ -96,14 +96,46 @@ pub fn disposition_for(
     disposition(verdict, exempt)
 }
 
+pub enum Cached {
+    Confirmed(Verdict),
+    Pending(Review),
+}
+
+#[derive(serde::Deserialize, serde::Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Review {
+    pub reason: ReviewReason,
+    pub primary_probability: Option<f64>,
+    pub flip_probability: Option<f64>,
+}
+
+#[derive(Clone, Copy, serde::Deserialize, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewReason {
+    FlipInconsistent,
+    MissingProbability,
+    LowConfidence,
+}
+impl ReviewReason {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::FlipInconsistent => "flip_inconsistent",
+            Self::MissingProbability => "missing_probability",
+            Self::LowConfidence => "low_confidence",
+        }
+    }
+}
+
+const REVIEW_HEADER: &[u8] = b"truing-review-v1\n";
+
 /// Directory of content-addressed verdict files.
 ///
 /// Each entry is written through a synced temporary file and renamed into
-/// place. Only explicit pass/violation verdicts can be stored; errors,
-/// timeouts, unknown replies and review outcomes never reach this type.
+/// place. A review has a separate format so legacy readers fail closed.
 #[derive(Debug, Clone)]
 pub struct DiskCache {
     root: PathBuf,
+    refreshed: Option<std::collections::HashSet<Key>>,
 }
 
 impl DiskCache {
@@ -111,7 +143,14 @@ impl DiskCache {
         let root = root.into();
         fs::create_dir_all(&root)
             .map_err(|err| format!("cache directory {}: {err}", root.display()))?;
-        Ok(Self { root })
+        Ok(Self {
+            root,
+            refreshed: None,
+        })
+    }
+    pub fn recheck_review(mut self, enabled: bool) -> Self {
+        self.refreshed = enabled.then(Default::default);
+        self
     }
 
     pub fn root(&self) -> &Path {
@@ -123,6 +162,14 @@ impl DiskCache {
     }
 
     pub fn lookup_entry(&self, key: &Key) -> Result<Option<Verdict>, String> {
+        match self.decision(key)? {
+            Some(Cached::Confirmed(v)) => Ok(Some(v)),
+            Some(Cached::Pending(_)) => Err("pending review requires the decision API".into()),
+            None => Ok(None),
+        }
+    }
+
+    fn read(&self, key: &Key) -> Result<Option<Cached>, String> {
         let path = self.entry_path(key);
         if crate::extract::is_reparse_or_symlink(&path) {
             return Err("linked cache entry".into());
@@ -132,8 +179,24 @@ impl DiskCache {
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(err) => return Err(format!("cache read {}: {err}", path.display())),
         };
+        if let Some(data) = bytes.strip_prefix(REVIEW_HEADER) {
+            let review: Review =
+                serde_json::from_slice(data).map_err(|_| "invalid review entry")?;
+            if [review.primary_probability, review.flip_probability]
+                .into_iter()
+                .flatten()
+                .any(|p| !(0.0..=1.0).contains(&p))
+            {
+                return Err("invalid review probability".into());
+            }
+            return Ok(self
+                .refreshed
+                .as_ref()
+                .is_none_or(|keys| keys.contains(key))
+                .then_some(Cached::Pending(review)));
+        }
         decode_entry(&bytes)
-            .map(Some)
+            .map(|v| Some(Cached::Confirmed(v)))
             .map_err(|why| format!("{}: {why}", path.display()))
     }
 
@@ -151,6 +214,18 @@ impl DiskCache {
 }
 
 impl Results for DiskCache {
+    fn decision(&self, key: &Key) -> Result<Option<Cached>, String> {
+        self.read(key)
+    }
+    fn store_review(&mut self, key: Key, review: Review) -> Result<(), String> {
+        let mut bytes = REVIEW_HEADER.to_vec();
+        serde_json::to_writer(&mut bytes, &review).map_err(|_| "invalid review")?;
+        atomic_write(&self.root, &self.entry_path(&key), &bytes)?;
+        if let Some(keys) = &mut self.refreshed {
+            keys.insert(key);
+        }
+        Ok(())
+    }
     fn lookup(&self, key: &Key) -> Result<Option<Verdict>, String> {
         self.lookup_entry(key)
     }

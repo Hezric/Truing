@@ -24,11 +24,63 @@
     },
     "golden_cases": {
       "type": "string"
+    },
+    "source_locks": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "string"
+      },
+      "default": {}
+    },
+    "gate_facts": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/GateFacts"
+      }
     }
   },
   "additionalProperties": false,
   "required": [
     "schema_version",
     "golden_cases"
-  ]
+  ],
+  "$defs": {
+    "GateFacts": {
+      "type": "object",
+      "properties": {
+        "rule_id": {
+          "type": "string"
+        },
+        "paths": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "minItems": 1
+        },
+        "evidence": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "minItems": 1
+        },
+        "facts": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "minItems": 2,
+          "maxItems": 5
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "rule_id",
+        "paths",
+        "evidence",
+        "facts"
+      ]
+    }
+  }
 }

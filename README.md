@@ -37,6 +37,8 @@ truing run . --format json
 truing bench . --format json
 ```
 
+Use `truing run . --staged` before a commit or `truing run . --git-changed` while editing. The [scope report](docs/features/contracts.md#run-scope) tells you when a change prompted a full check. Cached reviews still block. Use `--recheck-review` to ask again.
+
 The JSON report omits source text. Exit code `0` means success, `1` means a violation or pending review, and `2` indicates a configuration or runtime error.
 
 - [Model setup, privacy and remote inference](docs/features/contracts.md#host-policy)

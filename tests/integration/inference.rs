@@ -448,7 +448,7 @@ fn bidirectional_confirmation_and_needs_review() {
     assert_eq!(result.disposition, Disposition::Blocking);
     assert_eq!(mock.calls().len(), 2);
 
-    // Inconsistent flip -> needs_review, never cached, exit 1.
+    // Inconsistent flip -> needs_review, cached, still exit 1.
     let mut cache = DiskCache::open(dir.path().join("c2")).unwrap();
     let mock = SharedMock::new(vec![
         Ok(native_answer(Choice::Violation, Some(0.99))),
@@ -463,14 +463,23 @@ fn bidirectional_confirmation_and_needs_review() {
     assert_eq!(result.outcome().exit_code(), 1);
     assert_eq!(result.review_reason, Some("flip_inconsistent"));
     assert_eq!(mock.calls().len(), 2);
-    assert!(
-        cache
-            .lookup(&content_key(&profile, &rule, "bad state"))
-            .unwrap()
-            .is_none()
-    );
+    let replay = evaluate_with_cache(
+        &profile,
+        &rule,
+        &slice,
+        0.8,
+        None,
+        &mut cache,
+        || -> Result<SharedMock, EngineError> { panic!("replay must not call the backend") },
+    )
+    .unwrap();
+    assert!(replay.cached);
+    assert_eq!(replay.disposition, Disposition::NeedsReview);
+    assert_eq!(replay.outcome().exit_code(), 1);
+    assert_eq!(replay.review_reason, result.review_reason);
     mock.push(Ok(native_answer(Choice::Violation, Some(0.99))));
     mock.push(Ok(native_answer(Choice::Violation, Some(0.99))));
+    let mut cache = cache.recheck_review(true);
     let retry = evaluate_with_cache(&profile, &rule, &slice, 0.8, None, &mut cache, || {
         Ok::<_, EngineError>(mock.clone())
     })
@@ -491,12 +500,20 @@ fn bidirectional_confirmation_and_needs_review() {
     assert_eq!(result.decision, Decision::NeedsReview);
     assert_eq!(result.review_reason, Some("low_confidence"));
     assert_eq!(mock.calls().len(), 2);
-    assert!(
-        cache
-            .lookup(&content_key(&profile, &rule, "bad state"))
-            .unwrap()
-            .is_none()
-    );
+    let replay = evaluate_with_cache(
+        &profile,
+        &rule,
+        &slice,
+        0.8,
+        None,
+        &mut cache,
+        || -> Result<SharedMock, EngineError> { panic!("replay must not call the backend") },
+    )
+    .unwrap();
+    assert!(replay.cached);
+    assert_eq!(replay.disposition, Disposition::NeedsReview);
+    assert_eq!(replay.outcome().exit_code(), 1);
+    assert_eq!(replay.review_reason, result.review_reason);
 
     // Missing native probabilities never fabricate confidence or a threshold.
     let mut cache = DiskCache::open(dir.path().join("c4")).unwrap();
@@ -557,12 +574,20 @@ fn chat_backends_never_fabricate_blocking_probability() {
     assert_eq!(evaluation.primary_probability, None);
     assert_eq!(evaluation.flip_probability, None);
     assert_eq!(mock.calls().len(), 2);
-    assert!(
-        cache
-            .lookup(&content_key(&profile, &rule, "bad state"))
-            .unwrap()
-            .is_none()
-    );
+    let replay = evaluate_with_cache(
+        &profile,
+        &rule,
+        &slice,
+        0.8,
+        None,
+        &mut cache,
+        || -> Result<SharedMock, EngineError> { panic!("replay must not call the backend") },
+    )
+    .unwrap();
+    assert!(replay.cached);
+    assert_eq!(replay.disposition, Disposition::NeedsReview);
+    assert_eq!(replay.outcome().exit_code(), 1);
+    assert_eq!(replay.review_reason, evaluation.review_reason);
 }
 
 #[test]
@@ -749,7 +774,11 @@ fn errors_timeouts_and_unknown_responses_never_store_pass() {
     })
     .unwrap();
     assert_eq!(review.decision, Decision::NeedsReview);
-    assert!(cache.lookup(&key).unwrap().is_none());
+    assert!(matches!(
+        cache.decision(&key),
+        Ok(Some(cache::Cached::Pending(_)))
+    ));
+    let mut cache = cache.recheck_review(true);
     assert_eq!(mock.calls().len(), 3);
 
     mock.push(Ok(native_answer(Choice::Violation, Some(0.95))));

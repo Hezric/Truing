@@ -1212,7 +1212,8 @@ fn markdown_context_preserves_paragraphs_within_budget() {
     let text = "# Need\n\nMotivation.\n\n# Alternatives\n\nDifference.\n\n# Setup\n\nSteps.";
     let sections = extract_pieces(ExtractKind::MarkdownSections, 100, "a.md", text).unwrap();
     assert_eq!(sections.len(), 3);
-    assert_eq!(sections[0].state, "# Need\n\nMotivation.");
+    assert!(sections[0].state.ends_with("# Need\n\nMotivation."));
+    assert!(sections[0].state.contains("Next: # Alternatives"));
     let intro = extract_pieces(ExtractKind::MarkdownOverview, 100, "a.md", text).unwrap();
     assert_eq!(intro.len(), 1);
     assert!(intro[0].state.contains("Difference."));
@@ -1280,7 +1281,14 @@ fn golden_cases_cover_each_rule_and_boundary_in_both_directions() {
         let state = case["state"].as_str().unwrap();
         let pieces = rule.extract_pieces("example.md", state).unwrap();
         assert_eq!(pieces.len(), 1);
-        assert_eq!(pieces[0].state, state);
+        assert_eq!(
+            pieces[0].state,
+            if pieces[0].item_key.is_empty() {
+                state.to_string()
+            } else {
+                format!("{}\n{state}", pieces[0].item_key)
+            }
+        );
     }
     for rule in rules {
         for boundary in [false, true] {
@@ -1293,6 +1301,33 @@ fn golden_cases_cover_each_rule_and_boundary_in_both_directions() {
                     rule.id
                 );
             }
+        }
+    }
+}
+
+#[test]
+fn continuations_keep_ancestry_and_sibling_context() {
+    for n in [2799, 2800, 2801, 6000] {
+        let text = format!(
+            "# Guide\n## History\n### Before\n### Example\n{}\n### After\n## Other\n### Elsewhere",
+            "文".repeat(n)
+        );
+        let pieces = extract_pieces(ExtractKind::MarkdownSections, 2800, "s.md", &text).unwrap();
+        let chunks: Vec<_> = pieces.iter().filter(|p| p.line == 5).collect();
+        assert!(chunks.len() >= 2);
+        assert_eq!(
+            chunks
+                .iter()
+                .map(|p| p.state.matches('文').count())
+                .sum::<usize>(),
+            n
+        );
+        for piece in chunks {
+            assert!(piece.state.contains("# Guide > ## History > ### Example"));
+            assert!(piece.state.contains("Previous: ### Before"));
+            assert!(piece.state.contains("Next: ### After"));
+            assert!(!piece.state.contains("Elsewhere"));
+            assert!(piece.state.chars().count() <= 2800);
         }
     }
 }

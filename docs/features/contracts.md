@@ -46,9 +46,46 @@ The binary decision prompt incorporates the primitive, instructions, criteria an
 
 For delivery checks, use exactly one quoted selector, `"@delivery/commit*.md"` or `"@delivery/intro*.md"`. Only direct files in the account's `~/.local/state/truing/<key>/` qualify. The key is the lowercase SHA-256 hex digest of the canonical project root in UTF-8 (on Windows, remove the verbatim prefix and use forward slashes). Links and junctions are forbidden. Host path and endpoint restrictions also apply to this directory. Reports use the logical `@delivery/` prefix. A missing selection requires `allow_empty: true`.
 
-Use `markdown_overview` to evaluate a preamble and the first two headed sections together. An oversized overview fails extraction. `markdown_sections` keeps each section together when it fits and falls back to paragraph chunks for longer sections. `whole_file` evaluates paragraphs independently.
+Use `markdown_overview` to evaluate a preamble and the first two headed sections together. An oversized overview fails extraction. `markdown_sections` includes the heading chain and previous and next sibling titles in each headed section. Every continuation repeats this context. The combined input fits the rule budget (at most 2,800 characters). Context that leaves no room for text fails extraction. `whole_file` evaluates paragraphs independently.
 
 A rubric can name one base using `extends: rules/base.yaml`. Resolve that file from the project root. URLs, absolute paths, traversal, links outside the repository, duplicate rule IDs and nested inheritance are errors. Base rules come first. Local `rules` append new IDs. Top-level `exemptions` maps existing rule IDs to lists of exemption bindings. Unknown IDs fail validation. No remote loading, commands or field merging occur.
+
+## Run scope
+
+The JSON `scope` is `full` by default. Choose one incremental mode.
+
+- `truing run . --paths docs README.md` intersects selectors with project-relative files and directories.
+- `truing run . --git-changed` checks the working tree against HEAD, including untracked non-ignored files. Use `--base origin/main` to change the baseline.
+- `truing run . --staged` compares the index with HEAD. It reads blobs directly for project inputs, including the configuration, rubrics and golden cases. Resolve merge conflicts first.
+
+Use the repository root for Git checks. An empty intersection is valid in `incremental` mode. Changes under `.config/truing/`, changes to declared configuration inputs or gate evidence, a missing requested path, any tracked deletion (including the old side of a rename), or an initial commit trigger `escalated-full`. The selected rubric then checks its entire snapshot. Outside Git, explicit paths have no baseline to detect other changes. Run a full check before landing. Delivery inputs remain account-local.
+
+## Optional context
+
+To select only description strings, use this selector in a rule. Dotted keys descend through objects and arrays. Selected objects and arrays contribute their string values. Reports use each string's physical source line, including after escaped newlines.
+
+```yaml
+selector:
+  paths: ["metadata/*.json"]
+  extract: json_fields
+  fields: [frontmatter.description, package.description, targetDescriptions]
+```
+
+These optional fields go in `truing.yaml`. Pin each upstream file by exact project-relative path and lowercase SHA-256 of its original bytes. Only identical files count toward `excluded` (one per matching rule). A line-ending or BOM change brings the file back into scope.
+
+```yaml
+source_locks:
+  vendor/guide.md: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+gate_facts:
+  - rule_id: tone
+    paths: ["docs/**/*.md"]
+    evidence: ["tools/check.py"]
+    facts:
+      - "The terminology check runs before commit."
+      - "It rejects outdated names outside quoted examples."
+```
+
+Truing verifies that every evidence path names a regular file in this project. It never runs the file or verifies the truth of the author's description. Missing evidence blocks validation. Two to five matching facts enter each slice and its cache key. Facts for other rules or paths leave that key unchanged.
 
 ## Host policy
 
@@ -70,7 +107,7 @@ The CLI does not download model assets. The CPU benchmark verifies SHA-256 befor
 
 ## Decisions and caching
 
-A primary pass takes one call. A suspected violation needs a second call with reversed choices. Only matching native violations with both chosen probabilities at or above the rule threshold are confirmed. All other suspected violations need review. The cache stores confirmed verdicts only. Time-limited exemptions are applied again on replay. An exemption binds the repository path, exact slice digest and rule digest, with a reason and creation or expiry date. Creation alone gives 30 days, with a maximum lifetime of 90 days.
+A primary pass takes one call. A suspected violation needs a second call with reversed choices. Only matching native violations with both chosen probabilities at or above the rule threshold are confirmed. All other suspected violations need review. Persistent caching also records pending reviews with their reason and chosen probabilities. They still block with exit 1. Use `truing run . --recheck-review` to refresh pending entries while reusing confirmed results. A failed request leaves the previous entry intact. Time-limited exemptions are applied again on replay. An exemption binds the repository path, exact slice digest and rule digest, with a reason and creation or expiry date. Creation alone gives 30 days, with a maximum lifetime of 90 days.
 
 Pin `expected_fingerprint` or a lowercase 64-digit hexadecimal `model_sha256` in host policy to enable persistent caching under `~/.cache/truing`. Every uncached response must include matching top-level `system_fingerprint` and/or `model_sha256` fields for all configured pins. This checks what the server reports. It cannot independently attest to the loaded weights. A server without identity metadata can run without pins and use in-memory caching. A stricter `--model-sha256` is allowed. `--no-state` disables disk caching while retaining identity checks. The `--cache-dir DIR` override is unavailable with host-pinned identity.
 
@@ -78,7 +115,7 @@ Pin `expected_fingerprint` or a lowercase 64-digit hexadecimal `model_sha256` in
 
 Install the CLI on PATH and provide a local server for cache misses. The pre-commit hook, Lefthook command and composite action each invoke `truing run . --format json` once per workspace. Language linters run separately.
 
-A complete run emits a UTF-8 JSON object with integer `version` 1, `skipped` and `findings`. Each finding has `rule_id`, `path`, one-based `line`, `verdict` (pass, violation, needs_review), `disposition` and boolean `cached`. Diagnostics go to stderr. Exit 0 means all findings passed or were exempted. Both unexempted violations and pending reviews block with exit 1. Configuration, privacy, coverage and runtime errors return 2 and take priority. Pending reviews include `primary_probability` and `flip_probability` for the chosen options (null when unavailable). The first applicable `review_reason` is `flip_inconsistent` for conflicting choices, `missing_probability` for uncalibrated agreement, or `low_confidence` for agreement below threshold on either call.
+A complete run emits a UTF-8 JSON object with integer `version` 1, `skipped` and `findings`. Each finding has `rule_id`, `path`, one-based `line`, `verdict` (pass, violation, needs_review), `disposition` and boolean `cached`. Diagnostics go to stderr. A protected selector input stops the run before inference. Its JSON diagnostic contains only `error` (`privacy`), `rule_id`, project-relative `path`, `line` (one-based or null when unavailable) and a fixed `detector` code. Exit 0 means all findings passed or were exempted. Both unexempted violations and pending reviews block with exit 1. Configuration, privacy, coverage and runtime errors return 2 and take priority. Pending reviews include `primary_probability` and `flip_probability` for the chosen options (null when unavailable). The first applicable `review_reason` is `flip_inconsistent` for conflicting choices, `missing_probability` for uncalibrated agreement, or `low_confidence` for agreement below threshold on either call.
 
 ## Golden regression cases
 

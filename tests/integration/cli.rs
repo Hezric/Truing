@@ -151,25 +151,57 @@ fn review_blocks_with_evidence() {
     let server = Server::http("127.0.0.1:0").unwrap();
     let port = server.server_addr().to_ip().unwrap().port().to_string();
     let worker = std::thread::spawn(move || {
-        for (choice, probability) in [("violation", 0.93), ("pass", 0.87)] {
+        for (choice, probability) in [
+            ("violation", 0.93),
+            ("pass", 0.87),
+            ("violation", 0.90),
+            ("pass", 0.91),
+            ("pass", 0.96),
+        ] {
             let request = server
                 .recv_timeout(Duration::from_secs(5))
                 .unwrap()
                 .unwrap();
             request
                 .respond(Response::from_string(
-                    json!({"answers":{"tone":{"choice":choice,"probability":probability}}})
+                    json!({"model_sha256":"a".repeat(64),"answers":{"tone":{"choice":choice,"probability":probability}}})
                         .to_string(),
                 ))
                 .unwrap();
         }
     });
-    let data = report(cli(&root, &["run", "--port", &port, "--no-state"], 1));
+    let digest = "a".repeat(64);
+    let args = [
+        "run",
+        "--port",
+        &port,
+        "--model-sha256",
+        &digest,
+        "--cache-dir",
+        ".test-home/.cache/truing",
+    ];
+    let data = report(cli(&root, &args, 1));
     let finding = &data["findings"][0];
     assert_eq!(finding["verdict"], "needs_review");
     assert_eq!(finding["review_reason"], "flip_inconsistent");
     assert_eq!(finding["primary_probability"], 0.93);
     assert_eq!(finding["flip_probability"], 0.87);
+    let mut replay = report(cli(&root, &args, 1));
+    assert_eq!(replay["findings"][0]["cached"], true);
+    replay["findings"][0]["cached"] = json!(false);
+    assert_eq!(replay, data);
+    let refresh = [&args[..], &["--recheck-review"]].concat();
+    fs::write(root.path().join("b.md"), "A paragraph.").unwrap();
+    let repeated = report(cli(&root, &refresh, 1));
+    assert_eq!(repeated["findings"][1]["cached"], true);
+    assert_eq!(
+        report(cli(&root, &refresh, 0))["findings"][0]["cached"],
+        false
+    );
+    assert_eq!(
+        report(cli(&root, &refresh, 0))["findings"][0]["cached"],
+        true
+    );
     worker.join().unwrap();
 }
 
@@ -193,9 +225,13 @@ fn preflight_before_inference_and_cross_process_reuse() {
     let doc = root.path().join("a.md");
     fs::write(&doc, "Original paragraph.").unwrap();
     let other = root.path().join("z.md");
-    fs::write(&other, "password: Abcdefgh123456789").unwrap();
+    fs::write(&other, "safe\npassword: Abcdefgh123456789").unwrap();
     let denied = cli(&root, &args, 2);
     assert!(denied.stdout.is_empty());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&denied.stderr).unwrap(),
+        json!({"error":"privacy","path":"z.md","rule_id":"tone","line":2,"detector":"secret_prescan_assignment"})
+    );
     assert!(!String::from_utf8_lossy(&denied.stderr).contains("Abcdefgh"));
     assert!(server.try_recv().unwrap().is_none());
     fs::remove_file(other).unwrap();
@@ -475,4 +511,260 @@ fn bench_scores_fresh_decisions_and_reports_reviews_separately() {
         assert!(!result.to_string().contains("Good"));
     }
     worker.join().unwrap();
+}
+
+fn git_fixture(root: &TempDir, args: &[&str]) {
+    let output = Command::new("git")
+        .current_dir(root.path())
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn git_scopes_use_the_right_snapshot_and_escalate() {
+    let root = repo();
+    let dir = root.path();
+    let doc = dir.join("a space.md");
+    let other = dir.join("unchanged.md");
+    fs::write(&doc, "old").unwrap();
+    fs::write(&other, "also old").unwrap();
+    let entry = "schema_version: 1\nextends: base.yaml\nrules: []\n";
+    fs::write(dir.join("base.yaml"), RULE).unwrap();
+    fs::write(dir.join("rubric.yaml"), entry).unwrap();
+    git_fixture(&root, &["init", "-q"]);
+    git_fixture(&root, &["add", "."]);
+    // Build a synthetic baseline without invoking commit hooks or a signing agent.
+    let tree = Command::new("git")
+        .arg("write-tree")
+        .current_dir(dir)
+        .output()
+        .unwrap();
+    let commit = Command::new("git")
+        .current_dir(dir)
+        .args([
+            "-c",
+            "user.name=Fixture",
+            "-c",
+            "user.email=fixture@example.org",
+            "commit-tree",
+            std::str::from_utf8(&tree.stdout).unwrap().trim(),
+            "-m",
+            "fixture",
+        ])
+        .output()
+        .unwrap();
+    git_fixture(
+        &root,
+        &[
+            "update-ref",
+            "HEAD",
+            std::str::from_utf8(&commit.stdout).unwrap().trim(),
+        ],
+    );
+    let server = Server::http("127.0.0.1:0").unwrap();
+    let port = server.server_addr().to_ip().unwrap().port().to_string();
+    let worker = std::thread::spawn(move || {
+        for state in [
+            "index", "working", "new", "working", "working", "also old", "working", "also old",
+            "working", "also old", "also old",
+        ] {
+            let mut req = server
+                .recv_timeout(Duration::from_secs(15))
+                .unwrap()
+                .unwrap();
+            let body: Value = serde_json::from_reader(req.as_reader()).unwrap();
+            assert_eq!(body["state"], state);
+            req.respond(Response::from_string(
+                json!({"answers":{"tone":{"choice":"pass","probability":1.0}}}).to_string(),
+            ))
+            .unwrap();
+        }
+    });
+    let check = |args: &[&str], scope: &str, count: usize| {
+        let result = report(cli(
+            &root,
+            &[&["run", "--no-state", "--port", &port][..], args].concat(),
+            0,
+        ));
+        assert_eq!(result["scope"], scope);
+        assert_eq!(result["findings"].as_array().unwrap().len(), count);
+    };
+    check(&["--git-changed"], "incremental", 0);
+    fs::write(&doc, "index").unwrap();
+    git_fixture(&root, &["add", "a space.md"]);
+    fs::write(&doc, "working").unwrap();
+    fs::write(dir.join("rubric.yaml"), "broken working copy").unwrap();
+    check(&["--staged"], "incremental", 1);
+    fs::write(dir.join("rubric.yaml"), entry).unwrap();
+    fs::write(dir.join("new.md"), "new").unwrap();
+    check(&["--git-changed", "--base", "HEAD"], "incremental", 2);
+    check(&["--paths", "a space.md", "cases.json"], "incremental", 1);
+    fs::remove_file(dir.join("new.md")).unwrap();
+    check(&[], "full", 2);
+    fs::create_dir_all(dir.join(".config/truing")).unwrap();
+    fs::write(dir.join(".config/truing/gates.yaml"), "changed").unwrap();
+    check(&["--paths", "a space.md"], "escalated-full", 2);
+    fs::remove_file(dir.join(".config/truing/gates.yaml")).unwrap();
+    fs::write(dir.join("base.yaml"), RULE.replace("reader", "author")).unwrap();
+    check(&["--git-changed"], "escalated-full", 2);
+    fs::write(dir.join("base.yaml"), RULE).unwrap();
+    fs::remove_file(doc).unwrap();
+    git_fixture(&root, &["add", "-u"]);
+    check(&["--staged"], "escalated-full", 1);
+    worker.join().unwrap();
+    for args in [
+        &["run", "--paths", "../bad"][..],
+        &["run", "--base", "HEAD"],
+        &["run", "--git-changed", "--staged"],
+        &["run", "--git-changed", "--base", "invalid-ref"],
+    ] {
+        cli(&root, args, 2);
+    }
+}
+
+#[test]
+fn locked_sources_and_verified_facts_are_local_to_matching_slices() {
+    let root = repo();
+    let dir = root.path();
+    fs::write(dir.join("check.py"), "print(1)").unwrap();
+    let doc = dir.join("source.md");
+    fs::write(&doc, "upstream\r\n").unwrap();
+    let config = format!(
+        "schema_version: 1\ngolden_cases: cases.json\nsource_locks:\n  source.md: '{}'\ngate_facts:\n  - rule_id: tone\n    paths: [source.md]\n    evidence: [check.py]\n    facts: ['Checks names', 'Blocks on mismatch']\n",
+        truing::extract::sha256_text("upstream\r\n")
+    );
+    fs::write(dir.join("truing.yaml"), &config).unwrap();
+    assert_eq!(report(cli(&root, &["run"], 0))["excluded"], 1);
+    fs::write(&doc, "upstream\n").unwrap();
+    fs::write(dir.join("other.md"), "other").unwrap();
+    let collect = || {
+        let scope = truing::scope::Scope::full(dir).unwrap();
+        let cfg = truing::rules::load_config(dir).unwrap();
+        truing::rules::load_rubric(dir, None).unwrap().rules[0]
+            .collect_in(&scope, None, Some(&cfg))
+            .unwrap()
+            .0
+    };
+    let before = collect();
+    assert_eq!(before[0].state, "other");
+    assert!(before[1].state.contains("Checks names"));
+    fs::write(
+        dir.join("truing.yaml"),
+        config.replace("Checks names", "Checks paths"),
+    )
+    .unwrap();
+    let after = collect();
+    assert_eq!(before[0], after[0]);
+    assert_ne!(before[1].sha256, after[1].sha256);
+    fs::remove_file(dir.join("check.py")).unwrap();
+    cli(&root, &["validate"], 2);
+    cli(&root, &["run", "--paths", "other.md"], 2);
+}
+
+#[test]
+fn json_fields_keep_physical_lines_and_redact_decoded_hits() {
+    let root = repo();
+    let dir = root.path();
+    fs::write(
+        dir.join("rubric.yaml"),
+        RULE.replace("*.md", "data.json").replace(
+            "whole_file",
+            "json_fields\n      fields: [frontmatter.description, targetDescriptions]",
+        ),
+    )
+    .unwrap();
+    let spec = truing::rules::load_rubric(dir, None)
+        .unwrap()
+        .rules
+        .remove(0);
+    let text = r#"{"other":"same",
+        "frontmatter":{"description":
+        "same\n\ncontinued"},
+        "targetDescriptions":{"one":"same",
+        "two":["last"]}}"#;
+    let pieces = spec.extract_pieces("data.json", text).unwrap();
+    assert_eq!(
+        pieces.iter().map(|p| p.line).collect::<Vec<_>>(),
+        [3, 3, 4, 5]
+    );
+    assert!(pieces[3].state.ends_with("last"));
+    for n in 1..=8 {
+        let data = format!(
+            "{{{}\"targetDescriptions\":[\"pass\\u0077ord: abcdefgh1234\"]}}",
+            "\r\n".repeat(n)
+        );
+        fs::write(dir.join("data.json"), &data).unwrap();
+        let out = cli(&root, &["run"], 2);
+        assert!(out.stdout.is_empty());
+        assert_eq!(
+            serde_json::from_slice::<Value>(&out.stderr).unwrap(),
+            json!({"error":"privacy","rule_id":"tone","path":"data.json","line":n+1,"detector":"secret_prescan_assignment"})
+        );
+    }
+    assert!(!dir.join(".test-home/.cache").exists());
+}
+
+#[test]
+fn contextual_facts_do_not_suppress_prose() {
+    let root = repo();
+    let dir = root.path();
+    fs::write(dir.join("a.md"), "Please explain the process.").unwrap();
+    fs::write(
+        dir.join("rubric.yaml"),
+        RULE.replace("    flip: true", "    prefilter: note_fact\n    flip: true"),
+    )
+    .unwrap();
+    fs::write(dir.join("truing.yaml"),"schema_version: 1\ngolden_cases: cases.json\ngate_facts:\n  - rule_id: tone\n    paths: [a.md]\n    evidence: [check.py]\n    facts: ['Checks SHA-256', 'Blocks on mismatch']\n").unwrap();
+    fs::write(dir.join("check.py"), "print(1)").unwrap();
+    let server = Server::http("127.0.0.1:0").unwrap();
+    let port = server.server_addr().to_ip().unwrap().port().to_string();
+    let worker = std::thread::spawn(move || {
+        let mut req = server
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .unwrap();
+        let body: Value = serde_json::from_reader(req.as_reader()).unwrap();
+        assert!(body["state"].as_str().unwrap().contains("Checks SHA-256"));
+        req.respond(Response::from_string(
+            json!({"answers":{"tone":{"choice":"pass","probability":1.0}}}).to_string(),
+        ))
+        .unwrap();
+    });
+    let result = report(cli(&root, &["run", "--port", &port], 0));
+    assert_eq!(result["skipped"], 0);
+    worker.join().unwrap();
+}
+#[test]
+fn required_delivery_is_not_an_empty_intersection() {
+    let root = repo();
+    fs::write(
+        root.path().join("rubric.yaml"),
+        RULE.replace("*.md", "@delivery/commit*.md"),
+    )
+    .unwrap();
+    fs::write(root.path().join("input.md"), "input").unwrap();
+    let result = cli(&root, &["run", "--paths", "input.md"], 2);
+    assert!(String::from_utf8_lossy(&result.stderr).contains("InsufficientCoverage"));
+}
+
+#[test]
+fn path_denials_have_no_invented_line() {
+    let root = repo();
+    fs::write(
+        root.path().join("rubric.yaml"),
+        RULE.replace("*.md", "fixture.key"),
+    )
+    .unwrap();
+    fs::write(root.path().join("fixture.key"), "synthetic").unwrap();
+    let out = cli(&root, &["run", "--paths", "./fixture.key"], 2);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&out.stderr).unwrap(),
+        json!({"error":"privacy","rule_id":"tone","path":"fixture.key","line":null,"detector":"denylisted_key_or_vault"})
+    );
 }

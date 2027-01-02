@@ -156,8 +156,19 @@ pub fn evaluate_with_cache<B: DecisionClient>(
     }
     let exempt = exemption.is_some_and(|item| item.applies(rule, slice));
     let key = content_key(profile, rule, &slice.state);
-    let hit = cache.lookup(&key).map_err(EngineError::Cache)?;
-    if let Some(verdict) = hit {
+    use crate::cache::{Cached, Review, ReviewReason};
+    let hit = cache.decision(&key).map_err(EngineError::Cache)?;
+    if let Some(Cached::Pending(review)) = hit {
+        return Ok(Evaluation {
+            decision: Decision::NeedsReview,
+            disposition: Disposition::NeedsReview,
+            cached: true,
+            review_reason: Some(review.reason.label()),
+            primary_probability: review.primary_probability,
+            flip_probability: review.flip_probability,
+        });
+    }
+    if let Some(Cached::Confirmed(verdict)) = hit {
         let disposition = disposition_for(rule, slice, verdict, exemption);
         return Ok(Evaluation {
             decision: decision_for(verdict),
@@ -186,10 +197,10 @@ pub fn evaluate_with_cache<B: DecisionClient>(
                 .probability
                 .filter(|_| flip.kind == ProbabilityKind::NativeDecision);
             review_reason = match (flip.choice, primary_probability, flip_probability) {
-                (Choice::Pass, _, _) => Some("flip_inconsistent"),
-                (_, None, _) | (_, _, None) => Some("missing_probability"),
+                (Choice::Pass, _, _) => Some(ReviewReason::FlipInconsistent),
+                (_, None, _) | (_, _, None) => Some(ReviewReason::MissingProbability),
                 (_, Some(a), Some(b)) if !(a >= threshold && b >= threshold) => {
-                    Some("low_confidence")
+                    Some(ReviewReason::LowConfidence)
                 }
                 _ => None,
             };
@@ -219,14 +230,23 @@ pub fn evaluate_with_cache<B: DecisionClient>(
         Decision::Violation => cache
             .store(key, Verdict::Violation)
             .map_err(EngineError::Cache)?,
-        Decision::NeedsReview => {}
+        Decision::NeedsReview => cache
+            .store_review(
+                key,
+                Review {
+                    reason: review_reason.expect("pending decision"),
+                    primary_probability,
+                    flip_probability,
+                },
+            )
+            .map_err(EngineError::Cache)?,
     }
 
     Ok(Evaluation {
         decision,
         disposition,
         cached: false,
-        review_reason,
+        review_reason: review_reason.map(ReviewReason::label),
         primary_probability,
         flip_probability,
     })

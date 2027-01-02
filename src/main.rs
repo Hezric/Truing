@@ -8,7 +8,8 @@ use truing::{
     cache::{DiskCache, Exemption},
     engine::*,
     extract::{resolve_repo_file, safe_root},
-    rules::{self, SCHEMA_VERSION, load_config, load_rubric},
+    rules::{self, SCHEMA_VERSION},
+    scope::Scope,
 };
 
 #[derive(Parser)]
@@ -68,6 +69,20 @@ struct Run {
     /// Override the per-user cache directory.
     #[arg(long)]
     cache_dir: Option<PathBuf>,
+    /// Refresh only pending decisions.
+    #[arg(long)]
+    recheck_review: bool,
+    /// Restrict selectors to these project-relative files or directories.
+    #[arg(long,num_args=1..,conflicts_with_all=["git_changed","staged"])]
+    paths: Vec<String>,
+    /// Check changes against HEAD, including untracked files.
+    #[arg(long, conflicts_with = "staged")]
+    git_changed: bool,
+    #[arg(long, requires = "git_changed")]
+    base: Option<String>,
+    /// Check staged changes using index blobs.
+    #[arg(long)]
+    staged: bool,
 }
 impl Run {
     fn port(&self) -> u16 {
@@ -258,20 +273,28 @@ fn execute(cmd: &Command, home: &Path, cwd: &Path) -> Result<(u8, Value), Engine
         }
     }
     let policy = Arc::new(policy);
-    let config = load_config(&root).map_err(EngineError::Config)?;
-    let mut rubric = load_rubric(&root, config.rubric.as_deref()).map_err(EngineError::Config)?;
+    let mut scope = match cmd {
+        Command::Run(r) => Scope::new(&root, &r.paths, r.git_changed, r.base.as_deref(), r.staged),
+        _ => Scope::full(&root),
+    }
+    .map_err(EngineError::Config)?;
+    let config = rules::config_in(&scope).map_err(EngineError::Config)?;
+    let mut rubric = rules::rubric_in(&scope, config.rubric.as_deref(), rules::today_utc())
+        .map_err(EngineError::Config)?;
     let mut selected = 0..rubric.rules.len();
     let requested = project
         .rubric
         .as_deref()
-        .map(|p| resolve_repo_file(&root, p))
+        .map(|p| scope.resolve(p))
         .transpose()
         .map_err(EngineError::Privacy)?;
     let mut found = requested.is_none() || requested == rubric.path;
     for path in &config.additional_rubrics {
-        let extra = load_rubric(&root, Some(path)).map_err(EngineError::Config)?;
+        let extra = rules::rubric_in(&scope, Some(path), rules::today_utc())
+            .map_err(EngineError::Config)?;
         let start = rubric.rules.len();
         rubric.rules.extend(extra.rules);
+        rubric.bases.extend(extra.bases);
         if requested == extra.path {
             selected = start..rubric.rules.len();
             found = true;
@@ -282,7 +305,11 @@ fn execute(cmd: &Command, home: &Path, cwd: &Path) -> Result<(u8, Value), Engine
             "declare --rubric in truing.yaml".into(),
         ));
     }
-    let cases = rules::load_golden(&root, &config.golden_cases, &rubric.rules)
+    config
+        .check_gates(&rubric.rules)
+        .map_err(EngineError::Config)?;
+    scope.protect(&config, &rubric);
+    let cases = rules::golden_in(&scope, &config.golden_cases, &rubric.rules)
         .map_err(EngineError::Config)?;
     let (Command::Run(run) | Command::Bench(run)) = cmd else {
         return Ok((
@@ -294,7 +321,13 @@ fn execute(cmd: &Command, home: &Path, cwd: &Path) -> Result<(u8, Value), Engine
         return Err(EngineError::Config("--model is required for chat".into()));
     }
     if matches!(cmd, Command::Bench(_)) {
-        if project.rubric.is_some() || run.cache_dir.is_some() {
+        if project.rubric.is_some()
+            || run.cache_dir.is_some()
+            || run.staged
+            || run.git_changed
+            || !run.paths.is_empty()
+            || run.recheck_review
+        {
             return Err(EngineError::Config(
                 "bench always scores all rubrics without a cache".into(),
             ));
@@ -303,23 +336,27 @@ fn execute(cmd: &Command, home: &Path, cwd: &Path) -> Result<(u8, Value), Engine
             run.backend(&endpoint, &policy, &transport)
         });
     }
+    let mut excluded = 0;
     let mut jobs = vec![];
     let mut outcomes = vec![];
     // No source leaves the process before all selectors have passed privacy checks.
     for spec in &rubric.rules[selected] {
-        if truing::extract::delivery_pattern(&spec.selector.paths).is_some() {
+        let delivery = truing::extract::delivery_pattern(&spec.selector.paths).is_some();
+        if delivery {
             let dir = truing::extract::delivery_dir(&account_home()?, &root)
                 .map_err(EngineError::Privacy)?;
             policy.check_endpoint(&dir, &endpoint)?;
         }
-        let (pieces, stats) = spec.collect(&root, None).map_err(EngineError::Privacy)?;
-        if stats.blocked != 0 {
-            return Err(EngineError::Privacy(format!(
-                "{}: protected input",
-                spec.id
-            )));
+        let (pieces, stats) = spec
+            .collect_in(&scope, None, Some(&config))
+            .map_err(EngineError::Privacy)?;
+        if let Some(b) = stats.blocked_paths.first() {
+            return Err(EngineError::Privacy(json!({"error":"privacy","rule_id":spec.id,"path":b.path,"line":b.line,"detector":b.reason}).to_string()));
         }
-        if stats.parse_errors != 0 || pieces.is_empty() && !spec.allow_empty {
+        excluded += stats.excluded;
+        let empty_ok = stats.files_seen == stats.excluded
+            && (stats.excluded > 0 || !delivery && scope.label() == "incremental");
+        if stats.parse_errors != 0 || pieces.is_empty() && !spec.allow_empty && !empty_ok {
             outcomes.push(Outcome::InsufficientCoverage(spec.id.clone()));
         }
         jobs.push((spec, pieces));
@@ -331,7 +368,11 @@ fn execute(cmd: &Command, home: &Path, cwd: &Path) -> Result<(u8, Value), Engine
     }
     let digest = policy.model_sha256.as_deref();
     let mut cache: Box<dyn truing::Results> = if let Some(path) = cache_path {
-        Box::new(DiskCache::open(path).map_err(EngineError::Cache)?)
+        Box::new(
+            DiskCache::open(path)
+                .map_err(EngineError::Cache)?
+                .recheck_review(run.recheck_review),
+        )
     } else {
         Box::new(HashMap::new())
     };
@@ -359,11 +400,11 @@ fn execute(cmd: &Command, home: &Path, cwd: &Path) -> Result<(u8, Value), Engine
             revision: &revision,
         };
         for piece in pieces {
-            let slice = Slice::from(piece);
-            if !spec.needs_model(&slice) {
+            if spec.prefilter_piece(&piece).is_some() {
                 skipped += 1;
                 continue;
             }
+            let slice = Slice::from(piece);
             let exemption = spec
                 .exemption_applies(&slice)
                 .then(|| Exemption::rule_path(&spec.id, &slice.path));
@@ -388,8 +429,17 @@ fn execute(cmd: &Command, home: &Path, cwd: &Path) -> Result<(u8, Value), Engine
     }
     Ok((
         exit_code(&outcomes),
-        json!({"version":SCHEMA_VERSION,"findings":findings,"skipped":skipped}),
+        json!({"version":SCHEMA_VERSION,"scope":scope.label(),"excluded":excluded,"findings":findings,"skipped":skipped}),
     ))
+}
+
+fn diagnostic(error: &EngineError) -> String {
+    if let EngineError::Privacy(message) = error
+        && message.starts_with('{')
+    {
+        return message.clone();
+    }
+    format!("truing: {error:?}")
 }
 
 fn run_cli(cli: Cli, home: Result<PathBuf, EngineError>, cwd: &Path) -> u8 {
@@ -399,7 +449,7 @@ fn run_cli(cli: Cli, home: Result<PathBuf, EngineError>, cwd: &Path) -> u8 {
             code
         }
         Err(error) => {
-            eprintln!("truing: {error:?}");
+            eprintln!("{}", diagnostic(&error));
             error.exit_code()
         }
     }
@@ -420,7 +470,7 @@ pub(crate) fn run_test_cli(home: &Path, cwd: &Path, args: &[&str]) -> (u8, Vec<u
             Err(error) => (
                 error.exit_code(),
                 Vec::new(),
-                format!("truing: {error:?}\n").into_bytes(),
+                format!("{}\n", diagnostic(&error)).into_bytes(),
             ),
         },
         Err(err) => {

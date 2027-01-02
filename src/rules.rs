@@ -1,10 +1,9 @@
 use crate::extract::{
-    self, ExtractKind, ExtractStats, Piece, note_fact, prescan_text, prescan_value,
-    resolve_repo_file, safe_root, sha256_text,
+    self, ExtractKind, ExtractStats, Piece, note_fact, prescan_text, prescan_value, sha256_text,
 };
+use crate::scope::Scope;
 use crate::{Extractor, Rule, Slice, Verdict};
 use std::collections::HashSet;
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -61,6 +60,8 @@ pub struct Selector {
     #[schemars(length(min = 1))]
     pub paths: Vec<String>,
     pub extract: ExtractKind,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fields: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -151,7 +152,14 @@ impl RuleSpec {
     }
 
     pub fn extract_pieces(&self, path: &str, text: &str) -> Result<Vec<Piece>, String> {
-        extract::extract_pieces(self.selector.extract, self.slice_budget, path, text)
+        extract::extract_with_context(
+            self.selector.extract,
+            self.slice_budget,
+            path,
+            text,
+            &self.selector.fields,
+            "",
+        )
     }
 
     pub fn collect(
@@ -159,13 +167,23 @@ impl RuleSpec {
         root: &Path,
         state_path: Option<&Path>,
     ) -> Result<(Vec<Piece>, ExtractStats), String> {
+        self.collect_in(&Scope::full(root)?, state_path, None)
+    }
+    pub fn collect_in(
+        &self,
+        scope: &Scope,
+        state_path: Option<&Path>,
+        config: Option<&Config>,
+    ) -> Result<(Vec<Piece>, ExtractStats), String> {
+        let root = &scope.root;
         let Some(pattern) = extract::delivery_pattern(&self.selector.paths) else {
-            return extract::collect_repo(
-                root,
-                &self.selector.paths,
-                self.selector.extract,
+            return extract::collect_in(
+                scope,
+                &self.selector,
                 self.slice_budget,
                 state_path,
+                config,
+                &self.id,
             );
         };
         let home = crate::policy::account_home().map_err(|_| "cannot locate account profile")?;
@@ -173,13 +191,16 @@ impl RuleSpec {
         if !dir.try_exists().map_err(|e| e.to_string())? {
             return Ok(Default::default());
         }
-        let (mut pieces, stats) = extract::collect_repo(
+        let (mut pieces, mut stats) = extract::collect_repo(
             &dir,
             &[pattern.into()],
             self.selector.extract,
             self.slice_budget,
             state_path,
         )?;
+        for blocked in &mut stats.blocked_paths {
+            blocked.path.insert_str(0, "@delivery/");
+        }
         for piece in &mut pieces {
             piece.path.insert_str(0, "@delivery/");
         }
@@ -189,10 +210,16 @@ impl RuleSpec {
     /// Deterministic prefilter hook: returns a decision when the slice can be
     /// settled without a model call, or `None` when the model is required.
     pub fn prefilter_slice(&self, slice: &Slice) -> Option<PrefilterDecision> {
+        self.prefilter_text(&slice.state)
+    }
+    pub fn prefilter_piece(&self, piece: &Piece) -> Option<PrefilterDecision> {
+        self.prefilter_text(&piece.state[piece.prefilter_start..])
+    }
+    fn prefilter_text(&self, text: &str) -> Option<PrefilterDecision> {
         match self.prefilter {
             Prefilter::None => None,
             Prefilter::NoteFact => {
-                if note_fact(&slice.state) {
+                if note_fact(text) {
                     Some(PrefilterDecision::Skip)
                 } else {
                     None
@@ -240,6 +267,7 @@ impl Extractor for RuleSpec {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Rubric {
+    pub bases: Vec<String>,
     pub schema_version: u32,
     pub rules: Vec<RuleSpec>,
     pub path: Option<PathBuf>,
@@ -402,12 +430,12 @@ fn parse_exemption(rule_id: &str, b: Binding, today: Date) -> Result<Exemption, 
     })
 }
 
-fn choices(root: &Path, source: &ChoicesFrom) -> Result<Value, String> {
+fn choices(root: &Scope, source: &ChoicesFrom) -> Result<Value, String> {
     if !is_relative_selector_path(&source.path) || source.keys.is_empty() {
         return Err("invalid choices_from".into());
     }
-    let path = resolve_repo_file(root, Path::new(&source.path))?;
-    let raw = fs::read_to_string(path).map_err(|e| e.to_string())?;
+    let path = root.resolve(Path::new(&source.path))?;
+    let raw = root.read(&path)?;
     let data: Value = oneyaml::from_str(&raw).map_err(|_| "invalid choices_from source")?;
     let mut result = json!({});
     for key in &source.keys {
@@ -421,7 +449,7 @@ fn choices(root: &Path, source: &ChoicesFrom) -> Result<Value, String> {
     Ok(result)
 }
 
-fn compile(root: &Path, input: RuleFile, today: Date) -> Result<RuleSpec, String> {
+fn compile(root: &Scope, input: RuleFile, today: Date) -> Result<RuleSpec, String> {
     let mut semantic = serde_json::to_value(&input).map_err(|e| e.to_string())?;
     let fields = semantic.as_object_mut().unwrap();
     fields.shift_remove("exemptions");
@@ -447,6 +475,11 @@ fn compile(root: &Path, input: RuleFile, today: Date) -> Result<RuleSpec, String
     }) || !flip
         || instructions.trim().is_empty()
         || !(0.5 < min_confidence && min_confidence <= 1.)
+        || (selector.extract == ExtractKind::JsonFields) == selector.fields.is_empty()
+        || selector
+            .fields
+            .iter()
+            .any(|field| field.split('.').any(str::is_empty) || prescan_text(field).is_err())
         || selector.paths.is_empty()
         || selector.paths.iter().any(|p| {
             (p.starts_with("@delivery/") && extract::delivery_pattern(&selector.paths).is_none())
@@ -513,7 +546,8 @@ fn compile(root: &Path, input: RuleFile, today: Date) -> Result<RuleSpec, String
         Prefilter::None
     });
     let version = match selector.extract {
-        ExtractKind::MarkdownSections | ExtractKind::MarkdownOverview => "truing-slicer-2",
+        ExtractKind::MarkdownSections => "truing-slicer-3",
+        ExtractKind::MarkdownOverview => "truing-slicer-2",
         _ => SLICER_VERSION,
     };
     let slicer_version = format!("{version}:{}", selector.extract.as_str());
@@ -886,25 +920,31 @@ pub fn load_rubric_at(
     rubric_path: Option<&Path>,
     today: Date,
 ) -> Result<Rubric, String> {
-    let root = safe_root(root)?;
+    rubric_in(&Scope::full(root)?, rubric_path, today)
+}
+pub fn rubric_in(scope: &Scope, rubric_path: Option<&Path>, today: Date) -> Result<Rubric, String> {
+    let root = &scope.root;
     let path = match rubric_path {
         Some(path) if path.is_absolute() => path.to_path_buf(),
         Some(path) => root.join(path),
         None => root.join(RUBRIC_RELATIVE),
     };
-    let resolved = resolve_repo_file(&root, &path)?;
-    if !resolved.is_file() {
+    let resolved = scope.resolve(&path)?;
+    if scope.index.is_none() && !resolved.is_file() {
         return Err(format!("rubric_missing: {}", resolved.display()));
     }
-    let raw = fs::read_to_string(&resolved).map_err(|error| error.to_string())?;
+    let raw = scope.read(&resolved)?;
     let raw = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
-    let mut rubric = parse_rubric_at(&root, raw, today)?;
+    let mut rubric = parse_in(scope, raw, today)?;
     rubric.path = Some(resolved);
     Ok(rubric)
 }
 
 /// Parse and validate rubric YAML text against `root`, without reading a file.
 pub fn parse_rubric_at(root: &Path, raw_text: &str, today: Date) -> Result<Rubric, String> {
+    parse_in(&Scope::full(root)?, raw_text, today)
+}
+fn parse_in(root: &Scope, raw_text: &str, today: Date) -> Result<Rubric, String> {
     fn parse(text: &str) -> Result<RubricFile, String> {
         let raw: oneyaml::Value = oneyaml::from_str(text).map_err(|_| "invalid rubric YAML")?;
         let input: RubricFile =
@@ -917,12 +957,13 @@ pub fn parse_rubric_at(root: &Path, raw_text: &str, today: Date) -> Result<Rubri
     }
     let mut input = parse(raw_text)?;
     let mut digest = sha256_text(raw_text);
+    let bases = input.extends.iter().cloned().collect();
     if let Some(path) = input.extends.take() {
         if !is_relative_selector_path(&path) || path.contains(':') {
             return Err("extends requires a repository-relative file".into());
         }
-        let file = resolve_repo_file(root, Path::new(&path))?;
-        let base_text = fs::read_to_string(file).map_err(|_| "cannot read base rubric")?;
+        let file = root.resolve(Path::new(&path))?;
+        let base_text = root.read(&file).map_err(|_| "cannot read base rubric")?;
         let mut base = parse(&base_text)?;
         if base.extends.is_some() || base.rules.is_empty() {
             return Err("base rubric must contain rules and cannot extend another file".into());
@@ -959,6 +1000,7 @@ pub fn parse_rubric_at(root: &Path, raw_text: &str, today: Date) -> Result<Rubri
         rules.push(compile(root, rule, today)?);
     }
     Ok(Rubric {
+        bases,
         schema_version: SCHEMA_VERSION,
         rules,
         path: None,
@@ -975,11 +1017,69 @@ pub struct Config {
     #[serde(default)]
     pub additional_rubrics: Vec<PathBuf>,
     pub golden_cases: PathBuf,
+    #[serde(default)]
+    pub source_locks: std::collections::BTreeMap<String, String>,
+    #[serde(default)]
+    pub gate_facts: Vec<GateFacts>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct GateFacts {
+    pub rule_id: String,
+    #[schemars(length(min = 1))]
+    pub paths: Vec<String>,
+    #[schemars(length(min = 1))]
+    pub evidence: Vec<String>,
+    #[schemars(length(min = 2, max = 5))]
+    pub facts: Vec<String>,
+}
+
+impl Config {
+    pub fn check_gates(&self, rules: &[RuleSpec]) -> Result<(), String> {
+        if self
+            .gate_facts
+            .iter()
+            .any(|g| !rules.iter().any(|r| r.id == g.rule_id))
+        {
+            return Err("unknown gate rule".into());
+        }
+        Ok(())
+    }
+    pub fn context(&self, id: &str, path: &str) -> Result<String, String> {
+        let mut facts = vec![];
+        for g in &self.gate_facts {
+            if g.rule_id == id
+                && g.paths.iter().any(|p| {
+                    globset::GlobBuilder::new(p)
+                        .literal_separator(true)
+                        .build()
+                        .unwrap()
+                        .compile_matcher()
+                        .is_match(path)
+                })
+            {
+                facts.extend(&g.facts);
+            }
+        }
+        if facts.len() > 5 {
+            return Err("overlapping gates exceed five facts".into());
+        }
+        if facts.is_empty() {
+            return Ok(String::new());
+        }
+        Ok(format!("Repository checks: {}\n", json!(facts)))
+    }
 }
 
 pub fn load_config(root: &Path) -> Result<Config, String> {
-    let path = resolve_repo_file(root, Path::new("truing.yaml"))?;
-    let raw = fs::read_to_string(path).map_err(|_| "cannot read required truing.yaml")?;
+    config_in(&Scope::full(root)?)
+}
+pub fn config_in(scope: &Scope) -> Result<Config, String> {
+    let path = scope.resolve(Path::new("truing.yaml"))?;
+    let raw = scope
+        .read(&path)
+        .map_err(|_| "cannot read required truing.yaml")?;
     let config: Config =
         oneyaml::from_str(&raw).map_err(|_| "invalid truing.yaml (golden_cases is required)")?;
     if config.schema_version != SCHEMA_VERSION
@@ -994,6 +1094,42 @@ pub fn load_config(root: &Path) -> Result<Config, String> {
             })
     {
         return Err("invalid version or project-relative path".into());
+    }
+    let invalid = |p: &str| {
+        !is_relative_selector_path(p)
+            || p.contains([':', '\\'])
+            || p.split('/').any(|s| s.is_empty() || s == ".")
+            || extract::denylist_reason(p).is_some()
+    };
+    if config
+        .source_locks
+        .iter()
+        .any(|(p, d)| invalid(p) || !is_lower_hex_sha(d))
+    {
+        return Err("invalid source lock path or SHA-256".into());
+    }
+    for gate in &config.gate_facts {
+        if gate.paths.is_empty()
+            || gate.paths.iter().any(|p| {
+                invalid(p)
+                    || globset::GlobBuilder::new(p)
+                        .literal_separator(true)
+                        .build()
+                        .is_err()
+            })
+            || !(2..=5).contains(&gate.facts.len())
+            || gate
+                .facts
+                .iter()
+                .any(|s| s.trim().is_empty() || prescan_text(s).is_err())
+            || gate.evidence.is_empty()
+            || gate
+                .evidence
+                .iter()
+                .any(|p| invalid(p) || !scope.regular(Path::new(p)))
+        {
+            return Err("invalid gate facts or missing regular evidence file".into());
+        }
     }
     Ok(config)
 }
@@ -1013,15 +1149,24 @@ pub fn load_golden(
     path: &Path,
     rules: &[RuleSpec],
 ) -> Result<Vec<GoldenCase>, String> {
-    let file = resolve_repo_file(root, path)?;
-    if path
-        .ancestors()
-        .any(|part| extract::is_reparse_or_symlink(&root.join(part)))
+    golden_in(&Scope::full(root)?, path, rules)
+}
+pub fn golden_in(
+    scope: &Scope,
+    path: &Path,
+    rules: &[RuleSpec],
+) -> Result<Vec<GoldenCase>, String> {
+    let root = &scope.root;
+    let file = scope.resolve(path)?;
+    if scope.index.is_none()
+        && path
+            .ancestors()
+            .any(|part| extract::is_reparse_or_symlink(&root.join(part)))
     {
         return Err("golden_cases must not traverse links".into());
     }
-    let data = fs::read(file).map_err(|_| "cannot read golden_cases")?;
-    let cases: Vec<GoldenCase> = serde_json::from_slice(&data)
+    let data = scope.read(&file).map_err(|_| "cannot read golden_cases")?;
+    let cases: Vec<GoldenCase> = serde_json::from_str(&data)
         .map_err(|e| format!("invalid golden_cases JSON at line {}", e.line()))?;
     let mut coverage = std::collections::HashMap::new();
     for rule in rules {

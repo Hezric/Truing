@@ -3,6 +3,7 @@ pub mod engine;
 pub mod extract;
 pub mod policy;
 pub mod rules;
+pub mod scope;
 use std::collections::HashMap;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -36,6 +37,12 @@ pub struct Finding {
 }
 pub type Key = [u8; 32];
 pub trait Results {
+    fn decision(&self, key: &Key) -> Result<Option<cache::Cached>, String> {
+        self.lookup(key).map(|v| v.map(cache::Cached::Confirmed))
+    }
+    fn store_review(&mut self, _key: Key, _review: cache::Review) -> Result<(), String> {
+        Ok(())
+    }
     fn lookup(&self, key: &Key) -> Result<Option<Verdict>, String>;
     fn store(&mut self, key: Key, v: Verdict) -> Result<(), String>;
 }

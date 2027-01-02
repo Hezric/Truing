@@ -1019,6 +1019,7 @@ pub fn sha256_text(text: &str) -> String {
 #[serde(rename_all = "snake_case")]
 pub enum ExtractKind {
     WholeFile,
+    JsonFields,
     StructuredItems,
     NoteFactResidual,
     MarkdownItems,
@@ -1030,6 +1031,7 @@ pub enum ExtractKind {
 impl ExtractKind {
     pub fn as_str(self) -> &'static str {
         match self {
+            Self::JsonFields => "json_fields",
             Self::WholeFile => "whole_file",
             Self::StructuredItems => "structured_items",
             Self::NoteFactResidual => "note_fact_residual",
@@ -1048,6 +1050,8 @@ pub struct Piece {
     pub end_line: usize,
     pub state: String,
     pub item_key: String,
+    // Auxiliary evidence must not trigger a factual-note skip.
+    pub(crate) prefilter_start: usize,
     pub sha256: String,
 }
 
@@ -1063,6 +1067,7 @@ impl From<Piece> for Slice {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BlockedPath {
+    pub line: Option<usize>,
     pub path: String,
     pub reason: String,
 }
@@ -1073,6 +1078,7 @@ pub struct ExtractStats {
     pub blocked_paths: Vec<BlockedPath>,
     pub parse_errors: usize,
     pub files_seen: usize,
+    pub excluded: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1288,6 +1294,7 @@ fn markdown_parts(text: &str, kind: ExtractKind) -> Result<Vec<Part>, String> {
     let frontmatter = kind == ExtractKind::Frontmatter;
     let sections = kind == ExtractKind::MarkdownSections;
     let mut headings = 0;
+    let mut outline = Vec::new();
     use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
     let starts: Vec<_> = text.match_indices('\n').map(|(i, _)| i).collect();
     let part = |start: usize, end: usize, key: &str| Part {
@@ -1307,7 +1314,7 @@ fn markdown_parts(text: &str, kind: ExtractKind) -> Result<Vec<Part>, String> {
             Event::Start(Tag::MetadataBlock(_)) if frontmatter => {
                 return Ok(vec![part(span.start, span.end, "")]);
             }
-            Event::Start(Tag::Heading { .. }) if depth == 0 && !frontmatter => {
+            Event::Start(Tag::Heading { level, .. }) if depth == 0 && !frontmatter => {
                 if kind == ExtractKind::MarkdownOverview {
                     headings += 1;
                     if headings == 3 {
@@ -1317,6 +1324,9 @@ fn markdown_parts(text: &str, kind: ExtractKind) -> Result<Vec<Part>, String> {
                 }
                 if sections && span.start > start {
                     parts.push(part(start, span.start, ""));
+                }
+                if sections {
+                    outline.push((parts.len(), level, text[span.clone()].trim_end()));
                 }
                 start = span.start;
                 heading = text[span].trim_end();
@@ -1337,10 +1347,131 @@ fn markdown_parts(text: &str, kind: ExtractKind) -> Result<Vec<Part>, String> {
     if sections || kind == ExtractKind::MarkdownOverview {
         parts.push(part(start, text.len(), ""));
     }
+    // Track the last child of each open ancestor. A new sibling also
+    // completes the forward context of the previous sibling.
+    let mut stack: Vec<(usize, pulldown_cmark::HeadingLevel, &str)> = vec![];
+    for (index, level, title) in outline {
+        let mut sibling = None;
+        while stack.last().is_some_and(|(_, l, _)| *l >= level) {
+            let (previous, l, name) = stack.pop().unwrap();
+            if l == level {
+                sibling = Some(name);
+                parts[previous].key.push_str(&format!("\nNext: {title}"));
+            }
+        }
+        let chain = stack
+            .iter()
+            .map(|(_, _, s)| *s)
+            .chain([title])
+            .collect::<Vec<_>>()
+            .join(" > ");
+        parts[index].key = format!("Section: {chain}");
+        if let Some(name) = sibling {
+            parts[index].key.push_str(&format!("\nPrevious: {name}"))
+        }
+        stack.push((index, level, title));
+    }
     Ok(parts)
 }
+// Borrow raw JSON subtrees so equal strings and escaped newlines keep
+// their own physical source lines. serde_json validates depth before descent.
+fn json_parts(text: &str, fields: &[String]) -> Result<Vec<Part>, String> {
+    use serde_json::value::RawValue;
+    fn visit(
+        raw: &RawValue,
+        path: &mut Vec<String>,
+        fields: &[String],
+        selected: Option<&str>,
+        lines: &[usize],
+        base: usize,
+        out: &mut Vec<Part>,
+    ) -> Result<(), String> {
+        let selected = selected.or_else(|| {
+            fields
+                .iter()
+                .find(|f| f.split('.').eq(path.iter().map(String::as_str)))
+                .map(String::as_str)
+        });
+        let value = raw.get();
+        match value.as_bytes()[0] {
+            b'{' => {
+                let map: std::collections::BTreeMap<String, &RawValue> =
+                    serde_json::from_str(value).map_err(|_| "invalid JSON object")?;
+                for (key, child) in map {
+                    path.push(key);
+                    visit(child, path, fields, selected, lines, base, out)?;
+                    path.pop();
+                }
+            }
+            b'[' => {
+                let values: Vec<&RawValue> =
+                    serde_json::from_str(value).map_err(|_| "invalid JSON array")?;
+                for child in values {
+                    visit(child, path, fields, selected, lines, base, out)?;
+                }
+            }
+            b'"' if selected.is_some() => {
+                let offset = value.as_ptr() as usize - base;
+                out.push(Part {
+                    line: 1 + lines.partition_point(|i| *i < offset),
+                    key: selected.unwrap().to_owned(),
+                    body: serde_json::from_str(value).map_err(|_| "invalid JSON string")?,
+                });
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+    if fields.is_empty() {
+        return Err("missing JSON field selection".into());
+    }
+    let value: Value = serde_json::from_str(text).map_err(|_| "invalid JSON")?;
+    prescan_value(&value)?;
+    let raw: &RawValue = serde_json::from_str(text).map_err(|_| "invalid JSON")?;
+    let lines: Vec<_> = text.match_indices('\n').map(|(i, _)| i).collect();
+    let mut parts = vec![];
+    visit(
+        raw,
+        &mut vec![],
+        fields,
+        None,
+        &lines,
+        text.as_ptr() as usize,
+        &mut parts,
+    )?;
+    parts.sort_by_key(|p| p.line);
+    Ok(parts)
+}
+
+fn privacy_line(text: &str, reason: &str, json: bool) -> Option<usize> {
+    if let Some(n) = text
+        .lines()
+        .position(|line| scan_real_secret(line) == Some(reason))
+    {
+        return Some(n + 1);
+    }
+    if json {
+        let mut rest = text;
+        while let Some(start) = rest.find('"') {
+            let mut stream =
+                serde_json::Deserializer::from_str(&rest[start..]).into_iter::<String>();
+            let value = stream.next()?.ok()?;
+            if scan_real_secret(&value) == Some(reason) {
+                return Some(
+                    1 + text[..text.len() - rest.len() + start]
+                        .matches('\n')
+                        .count(),
+                );
+            }
+            rest = &rest[start + stream.byte_offset()..];
+        }
+    }
+    None
+}
+
 fn parts_for(kind: ExtractKind, text: &str) -> Result<Vec<Part>, String> {
     match kind {
+        ExtractKind::JsonFields => Err("missing JSON field selection".into()),
         ExtractKind::WholeFile => Ok(vec![Part {
             line: 1,
             key: String::new(),
@@ -1362,6 +1493,16 @@ pub fn extract_pieces(
     path: &str,
     text: &str,
 ) -> Result<Vec<Piece>, String> {
+    extract_with_context(kind, budget, path, text, &[], "")
+}
+pub(crate) fn extract_with_context(
+    kind: ExtractKind,
+    budget: usize,
+    path: &str,
+    text: &str,
+    fields: &[String],
+    context: &str,
+) -> Result<Vec<Piece>, String> {
     if text.contains('\0') {
         return Err("binary input".to_string());
     }
@@ -1378,11 +1519,18 @@ pub fn extract_pieces(
         prescan_value(&value)?;
     }
     let mut pieces = Vec::new();
-    for part in parts_for(kind, text)? {
+    let parts = if kind == ExtractKind::JsonFields {
+        json_parts(text, fields)?
+    } else {
+        parts_for(kind, text)?
+    };
+    for part in parts {
         let prefix = if !part.key.is_empty()
             && matches!(
                 kind,
                 ExtractKind::MarkdownItems
+                    | ExtractKind::MarkdownSections
+                    | ExtractKind::JsonFields
                     | ExtractKind::NoteFactResidual
                     | ExtractKind::StructuredItems
             ) {
@@ -1390,6 +1538,7 @@ pub fn extract_pieces(
         } else {
             String::new()
         };
+        let prefix = format!("{context}{prefix}");
         if char_len(&prefix) >= budget {
             return Err("item context too large".to_string());
         }
@@ -1398,14 +1547,16 @@ pub fn extract_pieces(
             kind,
             ExtractKind::MarkdownSections | ExtractKind::MarkdownOverview
         ) && !part.body.trim().is_empty()
-            && char_len(&part.body) <= budget
+            && char_len(&part.body) + char_len(&prefix) <= budget
         {
             vec![TextChunk {
                 start_line: part.line,
                 end_line: part.line + part.body.lines().count() - 1,
                 content: part.body,
             }]
-        } else if kind == ExtractKind::MarkdownOverview && char_len(&part.body) > budget {
+        } else if kind == ExtractKind::MarkdownOverview
+            && char_len(&part.body) + char_len(&prefix) > budget
+        {
             return Err("markdown overview exceeds context budget".into());
         } else {
             chunk_text_with_lines(&part.body, budget - char_len(&prefix), part.line - 1)
@@ -1415,10 +1566,26 @@ pub fn extract_pieces(
             prescan_text(&state)?;
             pieces.push(Piece {
                 path: path.to_string(),
-                line: chunk.start_line,
-                end_line: chunk.end_line,
+                line: if kind == ExtractKind::JsonFields {
+                    part.line
+                } else {
+                    chunk.start_line
+                },
+                end_line: if kind == ExtractKind::JsonFields {
+                    part.line
+                } else {
+                    chunk.end_line
+                },
                 sha256: sha256_text(&state),
                 item_key: part.key.clone(),
+                prefilter_start: if matches!(
+                    kind,
+                    ExtractKind::MarkdownSections | ExtractKind::JsonFields
+                ) {
+                    prefix.len()
+                } else {
+                    context.len()
+                },
                 state,
             });
         }
@@ -1535,6 +1702,7 @@ fn walk_selected(
             }) {
                 stats.blocked += 1;
                 stats.blocked_paths.push(BlockedPath {
+                    line: None,
                     path: rel,
                     reason: "protected_directory".to_string(),
                 });
@@ -1547,6 +1715,7 @@ fn walk_selected(
         if let Some(reason) = denylist_reason(&rel) {
             stats.blocked += 1;
             stats.blocked_paths.push(BlockedPath {
+                line: None,
                 path: rel,
                 reason: reason.to_string(),
             });
@@ -1555,6 +1724,7 @@ fn walk_selected(
         if is_reparse_or_symlink(&path) {
             stats.blocked += 1;
             stats.blocked_paths.push(BlockedPath {
+                line: None,
                 path: rel,
                 reason: "path_escape".to_string(),
             });
@@ -1652,8 +1822,31 @@ pub fn collect_repo(
     budget: usize,
     state_path: Option<&Path>,
 ) -> Result<(Vec<Piece>, ExtractStats), String> {
-    let root = safe_root(root)?;
-
+    let selector = crate::rules::Selector {
+        paths: patterns.to_vec(),
+        extract: kind,
+        fields: vec![],
+    };
+    collect_in(
+        &crate::scope::Scope::full(root)?,
+        &selector,
+        budget,
+        state_path,
+        None,
+        "",
+    )
+}
+pub(crate) fn collect_in(
+    scope: &crate::scope::Scope,
+    selector: &crate::rules::Selector,
+    budget: usize,
+    state_path: Option<&Path>,
+    config: Option<&crate::rules::Config>,
+    id: &str,
+) -> Result<(Vec<Piece>, ExtractStats), String> {
+    let root = &scope.root;
+    let kind = selector.extract;
+    let patterns = &selector.paths;
     let skip_state = state_path.map(|path| {
         if path.is_absolute() {
             path.to_path_buf()
@@ -1661,16 +1854,64 @@ pub fn collect_repo(
             root.join(path)
         }
     });
-    let (files, mut stats) = selected_files(&root, patterns)?;
+    let (files, mut stats) = if let Some(index) = &scope.index {
+        let globs = patterns
+            .iter()
+            .map(|p| {
+                globset::GlobBuilder::new(p)
+                    .literal_separator(true)
+                    .build()
+                    .map(|g| g.compile_matcher())
+                    .map_err(|_| "invalid selector")
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut files = vec![];
+        for rel in index.keys() {
+            let low = rel.to_ascii_lowercase();
+            if low
+                .split('/')
+                .any(|p| matches!(p, ".local-state" | ".agent-state"))
+                || format!("/{low}/").contains("/.local/state/")
+            {
+                continue;
+            }
+            if matches!(
+                denylist_reason(rel),
+                Some("protected_access" | "denylisted_onedrive")
+            ) && !patterns.iter().any(|p| denylist_reason(p).is_some())
+            {
+                continue;
+            }
+            if globs.iter().any(|g| g.is_match(rel)) {
+                files.push(SelectedFile {
+                    rel: rel.clone(),
+                    path: root.join(rel),
+                })
+            }
+        }
+        (files, ExtractStats::default())
+    } else {
+        selected_files(root, patterns)?
+    };
+    stats.blocked_paths.retain(|b| scope.intersects(&b.path));
+    stats.blocked = stats.blocked_paths.len();
     let mut pieces = Vec::new();
     for file in files {
-        let resolved = match resolve_repo_file(&root, &file.path) {
+        if !scope.includes(&file.rel) {
+            continue;
+        }
+        let resolved = match scope.resolve(&file.path) {
             Ok(path) => path,
             Err(reason) => {
                 stats.blocked += 1;
                 stats.blocked_paths.push(BlockedPath {
+                    line: None,
                     path: file.rel.clone(),
-                    reason,
+                    reason: if denylist_reason(&file.rel).is_some() {
+                        reason
+                    } else {
+                        "path_escape".into()
+                    },
                 });
                 continue;
             }
@@ -1679,19 +1920,58 @@ pub fn collect_repo(
             continue;
         }
         stats.files_seen += 1;
-        let text = match fs::read_to_string(&resolved) {
+        let text = match scope.read(&resolved) {
             Ok(text) => text,
             Err(_) => {
                 stats.parse_errors += 1;
                 continue;
             }
         };
+        let locked = config
+            .and_then(|c| c.source_locks.get(&file.rel))
+            .is_some_and(|lock| *lock == sha256_text(&text));
         let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
-        match extract_pieces(kind, budget, &file.rel, text) {
+        let context = config
+            .map(|c| c.context(id, &file.rel))
+            .transpose()?
+            .unwrap_or_default();
+        let result = if locked {
+            // A byte match exempts semantic inference only. Keep the same
+            // privacy boundary even when the input is a locked snapshot.
+            prescan_text(text).and_then(|_| {
+                if kind == ExtractKind::JsonFields
+                    || (file.rel.ends_with(".json")
+                        && matches!(
+                            kind,
+                            ExtractKind::StructuredItems | ExtractKind::NoteFactResidual
+                        ))
+                {
+                    let data: Value = serde_json::from_str(text).map_err(|_| "invalid JSON")?;
+                    prescan_value(&data)?;
+                } else if matches!(
+                    kind,
+                    ExtractKind::StructuredItems | ExtractKind::NoteFactResidual
+                ) {
+                    let data: Value =
+                        oneyaml::from_str(text).map_err(|_| "invalid structured input")?;
+                    prescan_value(&data)?;
+                }
+                stats.excluded += 1;
+                Ok(vec![])
+            })
+        } else {
+            extract_with_context(kind, budget, &file.rel, text, &selector.fields, &context)
+        };
+        match result {
             Ok(mut extracted) => pieces.append(&mut extracted),
             Err(reason) if reason.starts_with("secret_prescan_") => {
                 stats.blocked += 1;
                 stats.blocked_paths.push(BlockedPath {
+                    line: privacy_line(
+                        text,
+                        &reason,
+                        kind == ExtractKind::JsonFields || file.rel.ends_with(".json"),
+                    ),
                     path: file.rel,
                     reason,
                 });
