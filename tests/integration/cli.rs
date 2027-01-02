@@ -768,3 +768,29 @@ fn path_denials_have_no_invented_line() {
         json!({"error":"privacy","rule_id":"tone","path":"fixture.key","line":null,"detector":"denylisted_key_or_vault"})
     );
 }
+
+#[test]
+fn locked_word_table_style_keeps_the_privacy_boundary() {
+    let root = repo();
+    let dir = root.path();
+    for (value, code) in [
+        ("GridTable4Accent1", 0),
+        ("GridTable4Accent9", 2),
+        ("aB3cD5eF7gH9jK2mN4", 2),
+    ] {
+        let text = format!(r#"<w:tblStyle w:val="{value}"/>"#);
+        fs::write(dir.join("source.md"), &text).unwrap();
+        let config = format!(
+            "schema_version: 1\ngolden_cases: cases.json\nsource_locks:\n  source.md: '{}'\n",
+            truing::extract::sha256_text(&text)
+        );
+        fs::write(dir.join("truing.yaml"), config).unwrap();
+        let output = cli(&root, &["run"], code);
+        if code == 0 {
+            assert_eq!(report(output)["excluded"], 1);
+        } else {
+            let error: Value = serde_json::from_slice(&output.stderr).unwrap();
+            assert_eq!(error["detector"], "secret_prescan_high_entropy");
+        }
+    }
+}

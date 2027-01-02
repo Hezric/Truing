@@ -959,6 +959,21 @@ pub fn scan_real_secret(text: &str) -> Option<&'static str> {
                     || chars[index] == '-');
             if left_ok && right_ok && (16..=128).contains(&(index - start)) {
                 let token: String = chars[start..index].iter().collect();
+                const STYLE: &str = "<w:tblStyle w:val=\"";
+                // Word's built-in Grid Table 4 theme accents are public identifiers.
+                if matches!(
+                    token.strip_prefix("GridTable4Accent"),
+                    Some("1" | "2" | "3" | "4" | "5" | "6")
+                ) && chars[..start]
+                    .iter()
+                    .rev()
+                    .copied()
+                    .take(STYLE.len())
+                    .eq(STYLE.chars().rev())
+                    && chars.get(index) == Some(&'"')
+                {
+                    continue;
+                }
                 if is_high_entropy_literal(&token) {
                     return Some("secret_prescan_high_entropy");
                 }
