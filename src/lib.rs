@@ -45,6 +45,10 @@ pub trait Results {
     }
     fn lookup(&self, key: &Key) -> Result<Option<Verdict>, String>;
     fn store(&mut self, key: Key, v: Verdict) -> Result<(), String>;
+    /// Optional cross-process singleflight guard held while computing a miss.
+    fn lock_key(&self, _key: &Key) -> Result<Option<Box<dyn std::any::Any>>, String> {
+        Ok(None)
+    }
 }
 impl Results for HashMap<Key, Verdict> {
     fn lookup(&self, key: &Key) -> Result<Option<Verdict>, String> {
@@ -72,21 +76,32 @@ impl Profile<'_> {
         results: &mut impl Results,
         engine: &mut impl Engine,
     ) -> Result<Finding, String> {
-        let key = cache::content_key(self, rule, &slice.state);
-        let hit = results.lookup(&key)?;
-        let verdict = match hit {
-            Some(v) => v,
-            None => {
-                let v = engine.infer(rule, &slice.state)?;
-                results.store(key, v)?;
-                v
-            }
-        };
+        let state = cache::normalize_content(&slice.state);
+        let key = cache::content_key(self, rule, &state);
+        if let Some(verdict) = results.lookup(&key)? {
+            return Ok(Finding {
+                rule_id: rule.id.clone(),
+                slice,
+                verdict,
+                cached: true,
+            });
+        }
+        let _guard = results.lock_key(&key)?;
+        if let Some(verdict) = results.lookup(&key)? {
+            return Ok(Finding {
+                rule_id: rule.id.clone(),
+                slice,
+                verdict,
+                cached: true,
+            });
+        }
+        let verdict = engine.infer(rule, &state)?;
+        results.store(key, verdict)?;
         Ok(Finding {
             rule_id: rule.id.clone(),
             slice,
             verdict,
-            cached: hit.is_some(),
+            cached: false,
         })
     }
 }

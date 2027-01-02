@@ -21,6 +21,9 @@ pub struct Policy {
     pub expected_fingerprint: Option<String>,
     #[schemars(regex(pattern = r"^[a-f0-9]{64}$"))]
     pub model_sha256: Option<String>,
+    /// Optional ceiling for sustained inference duty, in percent (1..=100).
+    #[schemars(range(min = 1, max = 100))]
+    pub gpu_utilization_limit: Option<u8>,
     #[serde(default)]
     deny_roots: Vec<PathBuf>,
     #[serde(default)]
@@ -112,6 +115,9 @@ impl Policy {
                 .expected_fingerprint
                 .as_ref()
                 .is_some_and(|v| v.trim().is_empty())
+            || policy
+                .gpu_utilization_limit
+                .is_some_and(|v| !(1..=100).contains(&v))
         {
             return Err(invalid());
         }
@@ -126,6 +132,9 @@ impl Policy {
             *path = resolve(path)?;
         }
         Ok(policy)
+    }
+    pub fn gpu_utilization_limit(&self) -> u8 {
+        self.gpu_utilization_limit.unwrap_or(100)
     }
     pub fn check_path(&self, path: &Path) -> Result<(), EngineError> {
         if overlaps(&self.deny_roots, path) {
@@ -186,5 +195,41 @@ impl Policy {
             ));
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gpu_utilization_limit_defaults_to_100_and_validates_range() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path().join(".config/truing");
+        fs::create_dir_all(&dir).unwrap();
+        assert_eq!(
+            Policy::load(home.path()).unwrap().gpu_utilization_limit(),
+            100
+        );
+        for value in [1, 80, 100] {
+            fs::write(
+                dir.join("policy.yaml"),
+                format!("schema_version: 1\ngpu_utilization_limit: {value}\n"),
+            )
+            .unwrap();
+            assert_eq!(
+                Policy::load(home.path()).unwrap().gpu_utilization_limit(),
+                value
+            );
+        }
+        for text in [
+            "schema_version: 1\ngpu_utilization_limit: 0\n",
+            "schema_version: 1\ngpu_utilization_limit: 101\n",
+            "schema_version: 1\ngpu_utilization_limit: -1\n",
+            "schema_version: 1\ngpu_utilization_limit: high\n",
+        ] {
+            fs::write(dir.join("policy.yaml"), text).unwrap();
+            assert!(Policy::load(home.path()).is_err(), "{text}");
+        }
     }
 }

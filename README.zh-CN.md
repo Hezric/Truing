@@ -39,7 +39,7 @@ truing bench . --format json
 
 写作时用 `truing run . --git-changed` 检查改动，提交前用 `truing run . --staged` 检查暂存内容。[报告里的检查范围](docs/features/contracts.md#run-scope)会注明本次是否自动改为全量检查。命中待复核缓存仍会阻断提交，追加 `--recheck-review` 可重新判定。
 
-JSON 报告不包含原文。退出码 `0` 表示通过，`1` 表示违规或待复核，`2` 表示配置或运行错误。
+JSON 报告不包含原文。退出码 `0` 表示通过，`1` 表示违规或待复核，`2` 表示配置或运行错误。固定模型身份后，裁决会缓存在账户缓存目录中，可跨检出目录（包括新建 worktree）复用；追加 `--no-cache` 可绕过缓存，运行 `truing cache clear` 可清除已缓存的裁决。
 
 - [模型设置、隐私和远程推理](docs/features/contracts.md#host-policy)
 - [缓存与复核](docs/features/contracts.md#decisions-and-caching)

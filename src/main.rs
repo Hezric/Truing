@@ -30,6 +30,22 @@ enum Command {
     Eval { gold: PathBuf },
     /// Show active rules and cache configuration without contacting a server.
     Status(Project),
+    /// Inspect or clear cached decisions without contacting a server.
+    Cache(CacheCmd),
+}
+#[derive(Args)]
+struct CacheCmd {
+    #[command(subcommand)]
+    action: CacheAction,
+}
+#[derive(Subcommand)]
+enum CacheAction {
+    /// Remove cached verdict entries and singleflight lock files owned by Truing.
+    Clear {
+        /// Override the per-user cache directory.
+        #[arg(long)]
+        dir: Option<PathBuf>,
+    },
 }
 #[derive(Args)]
 struct Project {
@@ -64,8 +80,8 @@ struct Run {
     #[arg(long)]
     model_sha256: Option<String>,
     /// Disable persistent decisions.
-    #[arg(long, conflicts_with = "cache_dir")]
-    no_state: bool,
+    #[arg(long, visible_alias = "no-state", conflicts_with = "cache_dir")]
+    no_cache: bool,
     /// Override the per-user cache directory.
     #[arg(long)]
     cache_dir: Option<PathBuf>,
@@ -215,9 +231,36 @@ fn benchmark<B: DecisionClient>(
     ))
 }
 
+fn cache_dir_path(home: &Path, cwd: &Path, dir: Option<&PathBuf>) -> PathBuf {
+    match dir {
+        Some(dir) if dir.is_absolute() => dir.clone(),
+        Some(dir) => cwd.join(dir),
+        None => home.join(".cache/truing"),
+    }
+}
+
 fn execute(cmd: &Command, home: &Path, cwd: &Path) -> Result<(u8, Value), EngineError> {
     let mut policy = Policy::load(home)?;
+    if let Command::Cache(cache) = cmd {
+        return match &cache.action {
+            CacheAction::Clear { dir } => {
+                let path = policy.cache_path(&cache_dir_path(home, cwd, dir.as_ref()))?;
+                let stats = truing::cache::clear_cache(&path).map_err(EngineError::Cache)?;
+                Ok((
+                    0,
+                    json!({
+                        "version":SCHEMA_VERSION,
+                        "cache_dir":path.to_string_lossy(),
+                        "removed_verdicts":stats.verdicts,
+                        "removed_locks":stats.locks,
+                        "removed_bytes":stats.bytes,
+                    }),
+                ))
+            }
+        };
+    }
     let project = match cmd {
+        Command::Cache(_) => unreachable!(),
         Command::Eval { gold } => {
             let root = safe_root(cwd).map_err(EngineError::Privacy)?;
             policy.check_path(&root)?;
@@ -261,14 +304,10 @@ fn execute(cmd: &Command, home: &Path, cwd: &Path) -> Result<(u8, Value), Engine
         }
         policy.check_digest(run.model_sha256.as_deref())?;
         if matches!(cmd, Command::Run(_))
-            && !run.no_state
+            && !run.no_cache
             && (policy.model_sha256.is_some() || policy.expected_fingerprint.is_some())
         {
-            let path = match &run.cache_dir {
-                Some(dir) if dir.is_absolute() => dir.clone(),
-                Some(dir) => cwd.join(dir),
-                None => home.join(".cache/truing"),
-            };
+            let path = cache_dir_path(home, cwd, run.cache_dir.as_ref());
             cache_path = Some(policy.cache_path(&path)?);
         }
     }
@@ -314,7 +353,7 @@ fn execute(cmd: &Command, home: &Path, cwd: &Path) -> Result<(u8, Value), Engine
     let (Command::Run(run) | Command::Bench(run)) = cmd else {
         return Ok((
             0,
-            json!({"version":SCHEMA_VERSION,"rules":rubric.rules[selected].iter().map(|r|json!({"id":r.id,"rule_sha":r.rule_sha,"expired_exemptions":r.expired_exemptions(rules::today_utc()).len()})).collect::<Vec<_>>(),"persistent_cache":policy.model_sha256.is_some()||policy.expected_fingerprint.is_some()}),
+            json!({"version":SCHEMA_VERSION,"rules":rubric.rules[selected].iter().map(|r|json!({"id":r.id,"rule_sha":r.rule_sha,"expired_exemptions":r.expired_exemptions(rules::today_utc()).len()})).collect::<Vec<_>>(),"persistent_cache":policy.model_sha256.is_some()||policy.expected_fingerprint.is_some(),"gpu_utilization_limit":policy.gpu_utilization_limit()}),
         ));
     };
     if !matches!(run.backend, Backend::Systemone) && run.model.trim().is_empty() {
@@ -387,7 +426,7 @@ fn execute(cmd: &Command, home: &Path, cwd: &Path) -> Result<(u8, Value), Engine
     for (spec, pieces) in jobs {
         let rule = spec.to_rule();
         let revision = json!([
-            "binary-v1",
+            "binary-v2",
             format!("{:?}", run.backend),
             endpoint,
             policy.expected_fingerprint,
@@ -588,7 +627,12 @@ mod tests {
             }
         });
         assert_eq!(run(home, root, &[]).unwrap_err().exit_code(), 2);
-        assert_eq!(fs::read_dir(home.join(".cache/truing")).unwrap().count(), 0);
+        let verdicts = fs::read_dir(home.join(".cache/truing"))
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| entry.file_name().to_string_lossy().ends_with(".verdict"))
+            .count();
+        assert_eq!(verdicts, 0);
         assert_eq!(run(home, root, &[]).unwrap().0, 1);
         worker.join().unwrap();
         let (code, report) = run(home, root, &[]).unwrap();

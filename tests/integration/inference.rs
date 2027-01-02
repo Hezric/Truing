@@ -243,6 +243,121 @@ fn content_key_matches_profile_and_ignores_display_location() {
 }
 
 #[test]
+fn normalized_cache_hit_skips_backend() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cache = DiskCache::open(dir.path().join("cache")).unwrap();
+    let profile = test_profile();
+    let rule = test_rule();
+    let first = evaluate_with_cache(
+        &profile,
+        &rule,
+        &test_slice(1, "Alpha\nBeta"),
+        0.8,
+        None,
+        &mut cache,
+        || {
+            Ok::<SharedMock, EngineError>(SharedMock::new(vec![Ok(native_answer(
+                Choice::Pass,
+                Some(0.9),
+            ))]))
+        },
+    )
+    .unwrap();
+    assert!(!first.cached);
+    let hit = evaluate_with_cache(
+        &profile,
+        &rule,
+        &test_slice(7, "\u{feff}Alpha\r\nBeta"),
+        0.8,
+        None,
+        &mut cache,
+        || -> Result<SharedMock, EngineError> {
+            panic!("normalized hit must not construct a backend")
+        },
+    )
+    .unwrap();
+    assert!(hit.cached);
+    assert_eq!(hit.decision, Decision::Pass);
+    let trailing_newline = evaluate_with_cache(
+        &profile,
+        &rule,
+        &test_slice(8, "Alpha\nBeta\n"),
+        0.8,
+        None,
+        &mut cache,
+        || {
+            Ok::<SharedMock, EngineError>(SharedMock::new(vec![Ok(native_answer(
+                Choice::Pass,
+                Some(0.9),
+            ))]))
+        },
+    )
+    .unwrap();
+    assert!(
+        !trailing_newline.cached,
+        "trailing newline changes submitted content"
+    );
+}
+
+#[test]
+fn disk_cache_singleflight_coalesces_concurrent_misses() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache_path = dir.path().join("cache");
+    let barrier = Arc::new(std::sync::Barrier::new(2));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let rule = test_rule();
+    let slice = test_slice(1, "shared concurrent state");
+    let mut handles = Vec::new();
+    for _ in 0..2 {
+        let barrier = barrier.clone();
+        let calls = calls.clone();
+        let cache_path = cache_path.clone();
+        let rule = rule.clone();
+        let slice = slice.clone();
+        handles.push(thread::spawn(move || {
+            let mut cache = DiskCache::open(cache_path).unwrap();
+            let profile = test_profile();
+            barrier.wait();
+            let started = std::time::Instant::now();
+            let result =
+                evaluate_with_cache(&profile, &rule, &slice, 0.8, None, &mut cache, || {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    thread::sleep(Duration::from_millis(80));
+                    Ok::<SharedMock, EngineError>(SharedMock::new(vec![Ok(native_answer(
+                        Choice::Pass,
+                        Some(0.9),
+                    ))]))
+                })
+                .unwrap();
+            (result, started.elapsed())
+        }));
+    }
+    let results: Vec<_> = handles
+        .into_iter()
+        .map(|handle| handle.join().unwrap())
+        .collect();
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        results.iter().filter(|(result, _)| result.cached).count(),
+        1
+    );
+    assert_eq!(
+        results.iter().filter(|(result, _)| !result.cached).count(),
+        1
+    );
+    assert!(
+        results
+            .iter()
+            .all(|(result, _)| result.decision == Decision::Pass)
+    );
+    assert!(
+        results
+            .iter()
+            .any(|(_, elapsed)| *elapsed >= Duration::from_millis(60))
+    );
+}
+
+#[test]
 fn disk_cache_rebinds_lines_across_header_insertion() {
     let dir = tempfile::tempdir().unwrap();
     let mut cache = DiskCache::open(dir.path().join("cache")).unwrap();
@@ -618,8 +733,20 @@ fn systemone_adapter_wire_format_and_flip_order() {
             .iter()
             .any(|(name, value)| name == "Content-Type" && value == "application/json")
     );
+    assert!(
+        requests[0]
+            .2
+            .starts_with(r#"{"cache_prompt":true,"questions":{"#)
+    );
     assert!(requests[0].2.contains(r#""state":"bad state""#));
     assert!(requests[0].2.contains(r#""instructions":"plain language""#));
+    assert!(
+        requests[0]
+            .2
+            .find(r#""instructions":"plain language""#)
+            .unwrap()
+            < requests[0].2.find(r#""state":"bad state""#).unwrap()
+    );
     let primary_pass = requests[0].2.find(r#""criteria":{"pass""#).unwrap();
     let primary_violation = requests[0].2.find(r#""violation":"#).unwrap();
     assert!(primary_pass < primary_violation);
@@ -896,6 +1023,49 @@ fn corrupt_cache_fails_before_backend_construction() {
     assert!(matches!(error, EngineError::Cache(_)));
     assert_eq!(error.exit_code(), 2);
     assert_eq!(constructed.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn gpu_utilization_limit_paces_backend_calls() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path().join(".config/truing");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("policy.yaml"),
+        "schema_version: 1\ngpu_utilization_limit: 50\n",
+    )
+    .unwrap();
+    let policy = Arc::new(truing::policy::Policy::load(home.path()).unwrap());
+    struct SlowTransport;
+    impl HttpTransport for SlowTransport {
+        fn post_json(
+            &mut self,
+            _url: &str,
+            _headers: &[(String, String)],
+            _body: &str,
+            _timeout: Duration,
+        ) -> Result<HttpResponse, String> {
+            thread::sleep(Duration::from_millis(40));
+            ok_json(
+                r#"{"answers":{"tone":{"choice":"pass","probabilities":{"pass":0.9,"violation":0.1}}}}"#,
+            )
+        }
+    }
+    let mut backend = DecisionBackend::new(
+        BackendConfig::systemone("http://127.0.0.1:1").with_timeout_secs(5),
+        SlowTransport,
+    )
+    .unwrap()
+    .with_policy(policy);
+    let rule = test_rule();
+    let started = std::time::Instant::now();
+    let answer = backend.answer(&rule, "state", false).unwrap();
+    assert_eq!(answer.choice, Choice::Pass);
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed >= Duration::from_millis(75),
+        "paced call took {elapsed:?}"
+    );
 }
 
 #[test]

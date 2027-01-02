@@ -2,6 +2,7 @@
 
 use crate::{Key, Profile, Results, Rule, Slice, Verdict};
 use sha2::{Digest, Sha256};
+use std::borrow::Cow;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -10,21 +11,126 @@ const ENTRY_HEADER: &[u8] = b"truing-slice-v1\n";
 const PASS_BODY: &[u8] = b"pass\n";
 const VIOLATION_BODY: &[u8] = b"violation\n";
 
-/// Stable content key. Display path, line and slice order stay outside the key.
+/// Normalize only byte-encoding noise that leaves the semantic content intact:
+/// one leading UTF-8 BOM and CRLF/CR line endings. Blank lines, trailing
+/// whitespace, indentation, code fences and all other Markdown syntax stay
+/// byte-for-byte distinct because rules can inspect those features.
+pub fn normalize_content(text: &str) -> Cow<'_, str> {
+    let stripped = text.strip_prefix('\u{feff}').unwrap_or(text);
+    if !stripped.contains('\r') {
+        return if stripped.len() == text.len() {
+            Cow::Borrowed(text)
+        } else {
+            Cow::Borrowed(stripped)
+        };
+    }
+    let mut out = String::with_capacity(stripped.len());
+    let mut chars = stripped.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\r' {
+            if chars.peek() == Some(&'\n') {
+                chars.next();
+            }
+            out.push('\n');
+        } else {
+            out.push(ch);
+        }
+    }
+    Cow::Owned(out)
+}
+
+/// Bump this domain whenever prompt serialization, normalization or the
+/// decision protocol changes so older cached verdicts are never reused.
+const KEY_DOMAIN: &[u8] = b"truing-v2";
+
+/// Stable content key. Display path, line, slice order and worktree location
+/// stay outside the key; model/rule identity, revision and normalized content
+/// enter it.
 pub fn content_key(profile: &Profile<'_>, rule: &Rule, state: &str) -> Key {
+    let state = normalize_content(state);
     let mut hash = Sha256::new();
-    hash.update(b"truing-v1");
+    hash.update(KEY_DOMAIN);
     hash.update(profile.model_sha256);
     for part in [
         profile.revision,
         rule.id.as_str(),
         rule.semantics.as_str(),
-        state,
+        state.as_ref(),
     ] {
         hash.update((part.len() as u64).to_be_bytes());
         hash.update(part.as_bytes());
     }
     hash.finalize().into()
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct ClearStats {
+    pub verdicts: u64,
+    pub locks: u64,
+    pub bytes: u64,
+}
+
+fn cache_file_key(name: &str, suffix: &str) -> bool {
+    name.strip_suffix(suffix)
+        .is_some_and(|stem| stem.len() == 64 && stem.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+/// Remove only Truing-owned verdict and lock files below a validated cache
+/// directory. Unrelated files stay untouched; links fail closed.
+pub fn clear_cache(root: &Path) -> Result<ClearStats, String> {
+    if crate::extract::is_reparse_or_symlink(root) {
+        return Err("linked cache directory".into());
+    }
+    if !root.exists() {
+        return Ok(ClearStats::default());
+    }
+    if !root.is_dir() {
+        return Err("cache path is not a directory".into());
+    }
+    let mut stats = ClearStats::default();
+    for entry in
+        fs::read_dir(root).map_err(|err| format!("cache read {}: {err}", root.display()))?
+    {
+        let entry = entry.map_err(|err| err.to_string())?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !cache_file_key(&name, ".verdict") {
+            continue;
+        }
+        let path = entry.path();
+        if crate::extract::is_reparse_or_symlink(&path) {
+            return Err("linked cache entry".into());
+        }
+        let bytes = entry.metadata().map(|m| m.len()).unwrap_or(0);
+        fs::remove_file(&path).map_err(|err| format!("cache remove {}: {err}", path.display()))?;
+        stats.verdicts += 1;
+        stats.bytes += bytes;
+    }
+    let locks = root.join(".locks");
+    if locks.is_dir() {
+        if crate::extract::is_reparse_or_symlink(&locks) {
+            return Err("linked cache lock directory".into());
+        }
+        for entry in fs::read_dir(&locks)
+            .map_err(|err| format!("cache lock read {}: {err}", locks.display()))?
+        {
+            let entry = entry.map_err(|err| err.to_string())?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !cache_file_key(&name, ".lock") {
+                continue;
+            }
+            let path = entry.path();
+            if crate::extract::is_reparse_or_symlink(&path) {
+                return Err("linked cache lock".into());
+            }
+            let bytes = entry.metadata().map(|m| m.len()).unwrap_or(0);
+            fs::remove_file(&path)
+                .map_err(|err| format!("cache lock remove {}: {err}", path.display()))?;
+            stats.locks += 1;
+            stats.bytes += bytes;
+        }
+        let _ = fs::remove_dir(&locks);
+    }
+    Ok(stats)
 }
 
 pub fn key_hex(key: &Key) -> String {
@@ -211,6 +317,36 @@ impl DiskCache {
         }
         atomic_write(&self.root, &self.entry_path(key), &payload)
     }
+
+    pub fn clear(&self) -> Result<ClearStats, String> {
+        clear_cache(&self.root)
+    }
+
+    pub fn lock_key(&self, key: &Key) -> Result<Box<dyn std::any::Any>, String> {
+        let locks = self.root.join(".locks");
+        if crate::extract::is_reparse_or_symlink(&locks) {
+            return Err("linked cache lock directory".into());
+        }
+        fs::create_dir_all(&locks)
+            .map_err(|err| format!("cache lock directory {}: {err}", locks.display()))?;
+        if crate::extract::is_reparse_or_symlink(&locks) {
+            return Err("linked cache lock directory".into());
+        }
+        let path = locks.join(format!("{}.lock", key_hex(key)));
+        if crate::extract::is_reparse_or_symlink(&path) {
+            return Err("linked cache lock".into());
+        }
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&path)
+            .map_err(|err| format!("cache lock {}: {err}", path.display()))?;
+        file.lock()
+            .map_err(|err| format!("cache lock {}: {err}", path.display()))?;
+        Ok(Box::new(file))
+    }
 }
 
 impl Results for DiskCache {
@@ -232,6 +368,10 @@ impl Results for DiskCache {
 
     fn store(&mut self, key: Key, verdict: Verdict) -> Result<(), String> {
         self.store_entry(&key, verdict)
+    }
+
+    fn lock_key(&self, key: &Key) -> Result<Option<Box<dyn std::any::Any>>, String> {
+        DiskCache::lock_key(self, key).map(Some)
     }
 }
 

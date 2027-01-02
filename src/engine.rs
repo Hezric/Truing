@@ -155,33 +155,44 @@ pub fn evaluate_with_cache<B: DecisionClient>(
         ));
     }
     let exempt = exemption.is_some_and(|item| item.applies(rule, slice));
-    let key = content_key(profile, rule, &slice.state);
+    let state = crate::cache::normalize_content(&slice.state);
+    let key = content_key(profile, rule, &state);
     use crate::cache::{Cached, Review, ReviewReason};
-    let hit = cache.decision(&key).map_err(EngineError::Cache)?;
-    if let Some(Cached::Pending(review)) = hit {
-        return Ok(Evaluation {
-            decision: Decision::NeedsReview,
-            disposition: Disposition::NeedsReview,
-            cached: true,
-            review_reason: Some(review.reason.label()),
-            primary_probability: review.primary_probability,
-            flip_probability: review.flip_probability,
-        });
+    fn cached_evaluation(
+        hit: Cached,
+        rule: &Rule,
+        slice: &Slice,
+        exemption: Option<&Exemption>,
+    ) -> Evaluation {
+        match hit {
+            Cached::Pending(review) => Evaluation {
+                decision: Decision::NeedsReview,
+                disposition: Disposition::NeedsReview,
+                cached: true,
+                review_reason: Some(review.reason.label()),
+                primary_probability: review.primary_probability,
+                flip_probability: review.flip_probability,
+            },
+            Cached::Confirmed(verdict) => Evaluation {
+                decision: decision_for(verdict),
+                disposition: disposition_for(rule, slice, verdict, exemption),
+                cached: true,
+                review_reason: None,
+                primary_probability: None,
+                flip_probability: None,
+            },
+        }
     }
-    if let Some(Cached::Confirmed(verdict)) = hit {
-        let disposition = disposition_for(rule, slice, verdict, exemption);
-        return Ok(Evaluation {
-            decision: decision_for(verdict),
-            disposition,
-            cached: true,
-            review_reason: None,
-            primary_probability: None,
-            flip_probability: None,
-        });
+    if let Some(hit) = cache.decision(&key).map_err(EngineError::Cache)? {
+        return Ok(cached_evaluation(hit, rule, slice, exemption));
+    }
+    let _guard = cache.lock_key(&key).map_err(EngineError::Cache)?;
+    if let Some(hit) = cache.decision(&key).map_err(EngineError::Cache)? {
+        return Ok(cached_evaluation(hit, rule, slice, exemption));
     }
 
     let mut backend = make_backend()?;
-    let primary = backend.answer(rule, &slice.state, false)?;
+    let primary = backend.answer(rule, &state, false)?;
     let mut review_reason = None;
     let (decision, disposition, primary_probability, flip_probability) = match primary.choice {
         Choice::Pass => {
@@ -189,7 +200,7 @@ pub fn evaluate_with_cache<B: DecisionClient>(
             (Decision::Pass, disposition, primary.probability, None)
         }
         Choice::Violation => {
-            let flip = backend.answer(rule, &slice.state, true)?;
+            let flip = backend.answer(rule, &state, true)?;
             let primary_probability = primary
                 .probability
                 .filter(|_| primary.kind == ProbabilityKind::NativeDecision);
@@ -565,6 +576,7 @@ impl<T: HttpTransport> DecisionClient for DecisionBackend<T> {
             kind => chat_body(kind, &self.config.model, rule, state, flipped),
         };
         let body = payload.to_string();
+        let started = std::time::Instant::now();
         let response = self
             .transport
             .post_json(
@@ -574,17 +586,25 @@ impl<T: HttpTransport> DecisionClient for DecisionBackend<T> {
                 Duration::from_secs(self.config.timeout_secs),
             )
             .map_err(|err| EngineError::Unavailable(format!("backend transport failed: {err}")))?;
+        let elapsed = started.elapsed();
         ensure_success(response.status)?;
         if let Some(policy) = &self.policy {
             policy.verify_response(&response.body)?;
         }
-        match self.config.kind {
+        let answer = match self.config.kind {
             BackendKind::SystemOne => parse_systemone(&response.body, &rule.id),
             BackendKind::OpenAiCompatible | BackendKind::GitHubModels => {
                 parse_openai_chat(&response.body)
             }
             BackendKind::Ollama => parse_ollama_chat(&response.body),
+        }?;
+        if let Some(policy) = &self.policy {
+            let gap = pacing_gap(elapsed, policy.gpu_utilization_limit());
+            if !gap.is_zero() {
+                std::thread::sleep(gap);
+            }
         }
+        Ok(answer)
     }
 }
 
@@ -600,7 +620,9 @@ fn systemone_body(rule: &Rule, state: &str, flipped: bool) -> json::Value {
         .into_iter()
         .map(|(k, v)| (k.to_owned(), json!(v)))
         .collect();
-    json!({"state":state,"questions":{(rule.id.clone()):{"type":"choice","instructions":rule.semantics,"criteria":criteria}}})
+    // Put the static rule instructions before the varying state so a backend
+    // prompt cache can keep the rule prefix across consecutive slices.
+    json!({"cache_prompt":true,"questions":{(rule.id.clone()):{"type":"choice","instructions":rule.semantics,"criteria":criteria}},"state":state})
 }
 fn chat_body(
     kind: BackendKind,
@@ -626,6 +648,16 @@ fn chat_body(
     }
     body
 }
+fn pacing_gap(elapsed: Duration, limit_percent: u8) -> Duration {
+    if limit_percent >= 100 {
+        return Duration::ZERO;
+    }
+    let scaled = elapsed
+        .as_nanos()
+        .saturating_mul(u128::from(100 - limit_percent));
+    Duration::from_nanos((scaled / u128::from(limit_percent)).min(u128::from(u64::MAX)) as u64)
+}
+
 fn ensure_success(status: u16) -> Result<(), EngineError> {
     match status {
         200..=299 => Ok(()),
@@ -875,6 +907,20 @@ mod tests {
     use crate::policy::Policy;
     use serde_json::json;
     use std::fs;
+
+    #[test]
+    fn pacing_gap_matches_duty_cycle_ceiling() {
+        assert_eq!(pacing_gap(Duration::from_millis(100), 100), Duration::ZERO);
+        assert_eq!(
+            pacing_gap(Duration::from_millis(100), 80),
+            Duration::from_millis(25)
+        );
+        assert_eq!(
+            pacing_gap(Duration::from_millis(80), 50),
+            Duration::from_millis(80)
+        );
+        assert_eq!(pacing_gap(Duration::ZERO, 1), Duration::ZERO);
+    }
 
     #[test]
     fn remote_transport_requires_a_pinned_https_base_and_host_consent() {

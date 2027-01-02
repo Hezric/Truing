@@ -1,5 +1,6 @@
 use serde_json::{Value, json};
-use std::{fs, process::Command, time::Duration};
+use std::sync::{Arc, Mutex};
+use std::{fs, process::Command, time::Duration, time::Instant};
 use tempfile::TempDir;
 use tiny_http::{Response, Server};
 
@@ -126,7 +127,9 @@ fn commands_and_closed_config() {
     );
     cli(&root, &["--help"], 0);
     cli(&root, &["validate"], 0);
-    assert_eq!(report(cli(&root, &["status"], 0))["rules"][0]["id"], "tone");
+    let status = report(cli(&root, &["status"], 0));
+    assert_eq!(status["rules"][0]["id"], "tone");
+    assert_eq!(status["gpu_utilization_limit"], 100);
     cli(&root, &["run", "."], 2);
     cli(&root, &["validate", "--rubric", "../outside"], 2);
     fs::write(root.path().join("gold.json"),r#"[{"expected":"violation","actual":"violation","probability":0.9},{"expected":"pass","actual":"needs_review"}]"#).unwrap();
@@ -203,6 +206,173 @@ fn review_blocks_with_evidence() {
         true
     );
     worker.join().unwrap();
+}
+
+#[test]
+fn host_policy_paces_inference_duty_cycle() {
+    let root = repo();
+    fs::write(root.path().join("a.md"), "First paragraph.").unwrap();
+    fs::write(root.path().join("b.md"), "Second paragraph.").unwrap();
+    let server = Server::http("127.0.0.1:0").unwrap();
+    let port = server.server_addr().to_ip().unwrap().port();
+    let arrivals = Arc::new(Mutex::new(Vec::new()));
+    let worker_arrivals = Arc::clone(&arrivals);
+    let worker = std::thread::spawn(move || {
+        for _ in 0..2 {
+            let request = server
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap()
+                .unwrap();
+            worker_arrivals.lock().unwrap().push(Instant::now());
+            std::thread::sleep(Duration::from_millis(40));
+            request
+                .respond(Response::from_string(json!({"answers":{"tone":{"choice":"pass","probabilities":{"pass":0.95,"violation":0.05}}}}).to_string()))
+                .unwrap();
+        }
+    });
+    let dir = root.path().join(".test-home/.config/truing");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(
+        dir.join("policy.yaml"),
+        json!({"schema_version":1,"endpoint":format!("http://127.0.0.1:{port}"),"gpu_utilization_limit":50}).to_string(),
+    )
+    .unwrap();
+    cli(&root, &["run", ".", "--no-state"], 0);
+    worker.join().unwrap();
+    let arrivals = arrivals.lock().unwrap();
+    assert_eq!(arrivals.len(), 2);
+    let gap = arrivals[1].duration_since(arrivals[0]);
+    assert!(gap >= Duration::from_millis(65), "request spacing {gap:?}");
+}
+
+#[test]
+fn markdown_sections_reuse_unchanged_sections_after_edit() {
+    let root = repo();
+    fs::write(
+        root.path().join("rubric.yaml"),
+        RULE.replace("extract: whole_file", "extract: markdown_sections"),
+    )
+    .unwrap();
+    let doc = root.path().join("a.md");
+    fs::write(
+        &doc,
+        "## One\n\nFirst section body.\n\n## Two\n\nSecond section body.\n\n## Three\n\nThird section body.\n",
+    )
+    .unwrap();
+    let server = Server::http("127.0.0.1:0").unwrap();
+    let port = server.server_addr().to_ip().unwrap().port().to_string();
+    let digest = "a".repeat(64);
+    let worker_digest = digest.clone();
+    let worker = std::thread::spawn(move || {
+        for _ in 0..4 {
+            let request = server
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap()
+                .unwrap();
+            request
+                .respond(
+                    Response::from_string(
+                        json!({"model_sha256":worker_digest,"answers":{"tone":{"choice":"pass","probabilities":{"pass":0.95,"violation":0.05}}}}).to_string(),
+                    ),
+                )
+                .unwrap();
+        }
+    });
+    let args = [
+        "run",
+        ".",
+        "--port",
+        &port,
+        "--model-sha256",
+        &digest,
+        "--cache-dir",
+        ".test-home/.cache/truing",
+    ];
+    let first = report(cli(&root, &args, 0));
+    assert_eq!(first["findings"].as_array().unwrap().len(), 3);
+    assert!(
+        first["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|f| f["cached"] == false)
+    );
+    fs::write(
+        &doc,
+        "## One\n\nFirst section body.\n\n## Two\n\nSecond section body changed.\n\n## Three\n\nThird section body.\n",
+    )
+    .unwrap();
+    let second = report(cli(&root, &args, 0));
+    let findings = second["findings"].as_array().unwrap();
+    assert_eq!(findings.len(), 3);
+    assert_eq!(findings.iter().filter(|f| f["cached"] == true).count(), 2);
+    assert_eq!(findings.iter().filter(|f| f["cached"] == false).count(), 1);
+    worker.join().unwrap();
+}
+
+#[test]
+fn no_cache_disables_persistent_storage_and_cache_clear_removes_entries() {
+    let root = repo();
+    fs::write(root.path().join("a.md"), "A paragraph.").unwrap();
+    let server = Server::http("127.0.0.1:0").unwrap();
+    let port = server.server_addr().to_ip().unwrap().port();
+    let digest = "a".repeat(64);
+    let worker_digest = digest.clone();
+    let worker = std::thread::spawn(move || {
+        for _ in 0..2 {
+            let request = server
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap()
+                .unwrap();
+            request
+                .respond(
+                    Response::from_string(
+                        json!({"model_sha256":worker_digest,"answers":{"tone":{"choice":"pass","probabilities":{"pass":0.95,"violation":0.05}}}}).to_string(),
+                    ),
+                )
+                .unwrap();
+        }
+    });
+    let dir = root.path().join(".test-home/.config/truing");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(
+        dir.join("policy.yaml"),
+        json!({"schema_version":1,"endpoint":format!("http://127.0.0.1:{port}"),"model_sha256":digest}).to_string(),
+    )
+    .unwrap();
+    for _ in 0..2 {
+        let output = cli(&root, &["run", ".", "--no-cache"], 0);
+        assert_eq!(report(output)["findings"][0]["cached"], false);
+    }
+    worker.join().unwrap();
+    let cache = root.path().join(".test-home/.cache/truing");
+    let verdict_count = if cache.exists() {
+        fs::read_dir(&cache)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| entry.file_name().to_string_lossy().ends_with(".verdict"))
+            .count()
+    } else {
+        0
+    };
+    assert_eq!(verdict_count, 0);
+
+    fs::create_dir_all(cache.join(".locks")).unwrap();
+    let verdict = cache.join(format!("{}.verdict", "b".repeat(64)));
+    let lock = cache
+        .join(".locks")
+        .join(format!("{}.lock", "b".repeat(64)));
+    let unrelated = cache.join("keep.txt");
+    fs::write(&verdict, b"truing-slice-v1\npass\n").unwrap();
+    fs::write(&lock, b"").unwrap();
+    fs::write(&unrelated, b"keep").unwrap();
+    let cleared = report(cli(&root, &["cache", "clear"], 0));
+    assert_eq!(cleared["removed_verdicts"], 1);
+    assert_eq!(cleared["removed_locks"], 1);
+    assert!(cleared["removed_bytes"].as_u64().unwrap() > 0);
+    assert!(!verdict.exists());
+    assert!(!lock.exists());
+    assert_eq!(fs::read(&unrelated).unwrap(), b"keep");
 }
 
 #[test]
