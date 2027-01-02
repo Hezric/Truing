@@ -300,6 +300,39 @@ fn normalized_cache_hit_skips_backend() {
 }
 
 #[test]
+fn evaluate_submits_one_normalized_bom_and_keeps_double_bom_key_separate() {
+    let mut cache = HashMap::new();
+    let profile = test_profile();
+    let rule = test_rule();
+    let double = SharedMock::new(vec![Ok(native_answer(Choice::Pass, Some(0.9)))]);
+    let first = evaluate_with_cache(
+        &profile,
+        &rule,
+        &test_slice(1, "\u{feff}\u{feff}Alpha\r\nBeta"),
+        0.8,
+        None,
+        &mut cache,
+        || Ok::<_, EngineError>(double.clone()),
+    )
+    .unwrap();
+    assert!(!first.cached);
+    assert_eq!(double.calls()[0].1, "\u{feff}Alpha\nBeta");
+    let plain = SharedMock::new(vec![Ok(native_answer(Choice::Pass, Some(0.9)))]);
+    let second = evaluate_with_cache(
+        &profile,
+        &rule,
+        &test_slice(2, "Alpha\nBeta"),
+        0.8,
+        None,
+        &mut cache,
+        || Ok::<_, EngineError>(plain.clone()),
+    )
+    .unwrap();
+    assert!(!second.cached);
+    assert_eq!(plain.calls()[0].1, "Alpha\nBeta");
+}
+
+#[test]
 fn disk_cache_singleflight_coalesces_concurrent_misses() {
     let dir = tempfile::tempdir().unwrap();
     let cache_path = dir.path().join("cache");

@@ -5,6 +5,8 @@ use crate::{
 };
 use schemars::JsonSchema;
 use serde::Deserialize;
+use serde_json::Value;
+use sha2::{Digest, Sha256};
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -45,6 +47,54 @@ pub fn account_home() -> Result<PathBuf, EngineError> {
 
 fn invalid() -> EngineError {
     EngineError::Config("invalid host policy".into())
+}
+
+fn write_canonical_json(value: &Value, out: &mut String) -> Option<()> {
+    match value {
+        Value::Null => out.push_str("null"),
+        Value::Bool(value) => out.push_str(if *value { "true" } else { "false" }),
+        Value::Number(value) => out.push_str(&value.to_string()),
+        Value::String(value) => out.push_str(&serde_json::to_string(value).ok()?),
+        Value::Array(items) => {
+            out.push('[');
+            for (index, item) in items.iter().enumerate() {
+                if index > 0 {
+                    out.push(',');
+                }
+                write_canonical_json(item, out)?;
+            }
+            out.push(']');
+        }
+        Value::Object(map) => {
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            out.push('{');
+            for (index, key) in keys.into_iter().enumerate() {
+                if index > 0 {
+                    out.push(',');
+                }
+                out.push_str(&serde_json::to_string(key).ok()?);
+                out.push(':');
+                write_canonical_json(&map[key], out)?;
+            }
+            out.push('}');
+        }
+    }
+    Some(())
+}
+
+/// Stable SHA-256 token for a gateway fingerprint object. The canonical JSON
+/// uses sorted object keys, compact separators and UTF-8, matching the Python
+/// deploy/gateway protocol so the existing `expected_fingerprint` pin binds the
+/// engine, runtime and inference parameters without a request on cache hits.
+pub fn fingerprint_digest(fingerprint: &Value) -> Option<String> {
+    if !fingerprint.is_object() {
+        return None;
+    }
+    let mut canonical = String::new();
+    write_canonical_json(fingerprint, &mut canonical)?;
+    let digest = Sha256::digest(canonical.as_bytes());
+    Some(digest.iter().map(|byte| format!("{byte:02x}")).collect())
 }
 
 fn resolve(path: &Path) -> Result<PathBuf, EngineError> {
@@ -179,20 +229,36 @@ impl Policy {
         if self.model_sha256.is_none() && self.expected_fingerprint.is_none() {
             return Ok(());
         }
-        let reply: serde_json::Value = serde_json::from_str(body)
+        let reply: Value = serde_json::from_str(body)
             .map_err(|_| EngineError::InvalidResponse("invalid JSON".into()))?;
         if self
             .model_sha256
             .as_ref()
             .is_some_and(|s| reply["model_sha256"] != *s)
-            || self
-                .expected_fingerprint
-                .as_ref()
-                .is_some_and(|s| reply["system_fingerprint"] != *s)
         {
             return Err(EngineError::Config(
                 "missing or unexpected model identity".into(),
             ));
+        }
+        let fingerprint_object = reply.get("fingerprint");
+        if let (Some(pin), Some(Value::Object(object))) = (&self.model_sha256, fingerprint_object)
+            && object.get("model_sha256").and_then(Value::as_str) != Some(pin.as_str())
+        {
+            return Err(EngineError::Config(
+                "missing or unexpected model identity".into(),
+            ));
+        }
+        if let Some(expected) = &self.expected_fingerprint {
+            let observed = match reply.get("system_fingerprint") {
+                Some(Value::String(value)) => Some(value.clone()),
+                Some(Value::Null) | None => fingerprint_object.and_then(fingerprint_digest),
+                Some(_) => None,
+            };
+            if observed.as_deref() != Some(expected.as_str()) {
+                return Err(EngineError::Config(
+                    "missing or unexpected model identity".into(),
+                ));
+            }
         }
         Ok(())
     }
@@ -201,6 +267,67 @@ impl Policy {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fingerprint_digest_matches_canonical_gateway_protocol() {
+        let fingerprint = serde_json::json!({"protocol": 1, "model": "m"});
+        assert_eq!(
+            fingerprint_digest(&fingerprint).unwrap(),
+            "27b3f43d954596c09ced60c6a2d6dfeff68d77ddc11c163bd09d59033be0f0e7"
+        );
+        assert!(fingerprint_digest(&serde_json::json!(["m"])).is_none());
+    }
+
+    #[test]
+    fn response_identity_accepts_gateway_fingerprint_or_system_fingerprint() {
+        let fingerprint = serde_json::json!({
+            "runtime_id": "runtime-a",
+            "params_sha256": "b".repeat(64),
+            "model_sha256": "a".repeat(64)
+        });
+        let digest = fingerprint_digest(&fingerprint).unwrap();
+        let policy = Policy {
+            schema_version: 1,
+            endpoint: None,
+            allow_remote: false,
+            expected_fingerprint: Some(digest.clone()),
+            model_sha256: Some("a".repeat(64)),
+            gpu_utilization_limit: None,
+            deny_roots: Vec::new(),
+            loopback_only_roots: Vec::new(),
+        };
+        let model = "a".repeat(64);
+        let object_only = serde_json::json!({"model_sha256": model, "fingerprint": fingerprint});
+        assert!(policy.verify_response(&object_only.to_string()).is_ok());
+        let both = serde_json::json!({
+            "model_sha256": model,
+            "system_fingerprint": digest,
+            "fingerprint": fingerprint
+        });
+        assert!(policy.verify_response(&both.to_string()).is_ok());
+        for bad in [
+            serde_json::json!({"model_sha256": model, "answers": {}}),
+            serde_json::json!({"model_sha256": model, "fingerprint": {"runtime_id": "runtime-b"}}),
+            serde_json::json!({"model_sha256": model, "fingerprint": "not-an-object"}),
+            serde_json::json!({"model_sha256": model, "system_fingerprint": "wrong"}),
+            serde_json::json!({
+                "model_sha256": model,
+                "system_fingerprint": "wrong",
+                "fingerprint": fingerprint
+            }),
+        ] {
+            assert!(policy.verify_response(&bad.to_string()).is_err(), "{bad}");
+        }
+        let wrong_model_object = serde_json::json!({
+            "model_sha256": model,
+            "fingerprint": {"model_sha256": "c".repeat(64)}
+        });
+        assert!(
+            policy
+                .verify_response(&wrong_model_object.to_string())
+                .is_err()
+        );
+    }
 
     #[test]
     fn gpu_utilization_limit_defaults_to_100_and_validates_range() {

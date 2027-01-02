@@ -6,10 +6,11 @@ use std::time::{Duration, Instant};
 use truing::cache::{DiskCache, content_key, normalize_content};
 use truing::*;
 #[derive(Default)]
-struct Probe(usize);
+struct Probe(usize, Vec<String>);
 impl Engine for Probe {
     fn infer(&mut self, _: &Rule, state: &str) -> Result<Verdict, String> {
         self.0 += 1;
+        self.1.push(state.to_owned());
         if state == "error" {
             Err("unavailable".into())
         } else {
@@ -89,12 +90,9 @@ fn normalized_content_reuses_encoding_noise_but_keeps_syntax() {
     assert_eq!(normalize_content("Alpha\nBeta"), canonical);
     assert_eq!(normalize_content("Alpha\r\nBeta"), canonical);
     assert_eq!(normalize_content("\u{feff}Alpha\rBeta"), canonical);
+    let key = |text: &str| content_key(&profile, &rule, &normalize_content(text));
     for variant in ["Alpha\nBeta", "Alpha\r\nBeta", "\u{feff}Alpha\rBeta"] {
-        assert_eq!(
-            content_key(&profile, &rule, variant),
-            content_key(&profile, &rule, canonical),
-            "{variant:?}"
-        );
+        assert_eq!(key(variant), key(canonical), "{variant:?}");
     }
     // Blank lines, trailing whitespace/newlines, indentation, code fences and
     // interior BOMs change what is submitted, so they must never share a key.
@@ -110,13 +108,9 @@ fn normalized_content_reuses_encoding_noise_but_keeps_syntax() {
         "Alpha\nBeta!",
         "alpha\nBeta",
     ] {
-        assert_ne!(
-            content_key(&profile, &rule, different),
-            content_key(&profile, &rule, canonical),
-            "{different:?}"
-        );
+        assert_ne!(key(different), key(canonical), "{different:?}");
     }
-    let base = content_key(&profile, &rule, canonical);
+    let base = key(canonical);
     let other_model = Profile {
         model_sha256: [2; 32],
         revision: profile.revision,
@@ -138,7 +132,54 @@ fn normalized_content_reuses_encoding_noise_but_keeps_syntax() {
     assert_ne!(content_key(&other_revision, &rule, canonical), base);
     assert_ne!(content_key(&profile, &other_rule, canonical), base);
     assert_ne!(content_key(&profile, &other_semantics, canonical), base);
-    assert_ne!(content_key(&profile, &rule, other_context), base);
+    assert_ne!(key(other_context), base);
+}
+
+#[test]
+fn double_bom_is_submitted_as_one_bom_and_never_shares_the_plain_key() {
+    let mut cache = HashMap::new();
+    let mut probe = Probe::default();
+    let profile = Profile {
+        model_sha256: [3; 32],
+        revision: "cpu",
+    };
+    let rule = Rule {
+        id: "tone".into(),
+        semantics: "plain".into(),
+    };
+    let slice = |state: &str| Slice {
+        path: "demo.md".into(),
+        line: 1,
+        state: state.into(),
+    };
+    let first = profile
+        .check(
+            &rule,
+            slice("\u{feff}\u{feff}Alpha\r\nBeta"),
+            &mut cache,
+            &mut probe,
+        )
+        .unwrap();
+    assert!(!first.cached);
+    assert_eq!(probe.1, vec!["\u{feff}Alpha\nBeta"]);
+    let plain = profile
+        .check(&rule, slice("Alpha\nBeta"), &mut cache, &mut probe)
+        .unwrap();
+    assert!(
+        !plain.cached,
+        "one remaining BOM is not the same submitted text"
+    );
+    assert_eq!(probe.1.len(), 2);
+    let equivalent = profile
+        .check(
+            &rule,
+            slice("\u{feff}\u{feff}Alpha\rBeta"),
+            &mut cache,
+            &mut probe,
+        )
+        .unwrap();
+    assert!(equivalent.cached);
+    assert_eq!(probe.1.len(), 2);
 }
 
 #[test]

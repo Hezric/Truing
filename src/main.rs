@@ -648,4 +648,197 @@ mod tests {
         policy(home, config);
         assert_eq!(run(home, root, &[]).unwrap_err().exit_code(), 2);
     }
+
+    #[test]
+    fn gateway_fingerprint_object_invalidates_cache_after_parameter_switch() {
+        let home = tempfile::tempdir().unwrap();
+        let repo = tempfile::tempdir().unwrap();
+        let root = repo.path();
+        let home = home.path();
+        fs::write(
+            root.join("truing.yaml"),
+            "schema_version: 1\ngolden_cases: cases.json\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("cases.json"),
+            r#"[{"rule_id":"tone","state":"Good","expected_violation":false},{"rule_id":"tone","state":"Bad","expected_violation":true}]"#,
+        )
+        .unwrap();
+        fs::write(root.join("a.md"), "Sample paragraph.").unwrap();
+        fs::write(
+            root.join("rubric.yaml"),
+            "schema_version: 1\nrules:\n  - id: tone\n    selector: {paths: [a.md], extract: whole_file}\n    primitive: noul\n    instructions: Does the paragraph contain an insult?\n    flip: true\n",
+        )
+        .unwrap();
+        let model = "a".repeat(64);
+        let fingerprint_a = json!({
+            "schema_version": 1,
+            "extractor_version": "jev-slicer-1",
+            "policy_revision": 1,
+            "model_sha256": model,
+            "runtime_id": "llama.cpp-b13537-cu135-cuda",
+            "params_sha256": "b".repeat(64),
+            "alias": "elephant-1-9b-q4",
+            "contract_revision": 1
+        });
+        let mut fingerprint_b = fingerprint_a.clone();
+        fingerprint_b["params_sha256"] = json!("c".repeat(64));
+        let digest_a = truing::policy::fingerprint_digest(&fingerprint_a).unwrap();
+        let digest_b = truing::policy::fingerprint_digest(&fingerprint_b).unwrap();
+        assert_ne!(digest_a, digest_b);
+        let server = Server::http("127.0.0.1:0").unwrap();
+        let endpoint = format!("http://{}", server.server_addr());
+        policy(
+            home,
+            json!({
+                "schema_version": 1,
+                "expected_fingerprint": digest_a,
+                "model_sha256": model,
+                "endpoint": endpoint
+            }),
+        );
+        let worker = thread::spawn(move || {
+            for fingerprint in [
+                fingerprint_a.clone(),
+                fingerprint_a,
+                fingerprint_b.clone(),
+                fingerprint_b,
+            ] {
+                let request = server
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap()
+                    .unwrap();
+                request
+                    .respond(Response::from_string(
+                        json!({
+                            "model_sha256": "a".repeat(64),
+                            "fingerprint": fingerprint,
+                            "answers": {
+                                "tone": {"choice": "violation", "probability": 0.96}
+                            }
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap();
+            }
+        });
+        let first = run(home, root, &[]).unwrap();
+        assert_eq!(first.0, 1);
+        assert_eq!(first.1["findings"][0]["cached"], false);
+        let second = run(home, root, &[]).unwrap();
+        assert_eq!(second.0, 1);
+        assert_eq!(second.1["findings"][0]["cached"], true);
+        policy(
+            home,
+            json!({
+                "schema_version": 1,
+                "expected_fingerprint": digest_b,
+                "model_sha256": model,
+                "endpoint": endpoint
+            }),
+        );
+        let third = run(home, root, &[]).unwrap();
+        assert_eq!(third.0, 1);
+        assert_eq!(third.1["findings"][0]["cached"], false);
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn missing_gateway_fingerprint_identity_is_rejected_without_cache() {
+        let home = tempfile::tempdir().unwrap();
+        let repo = tempfile::tempdir().unwrap();
+        let root = repo.path();
+        let home = home.path();
+        fs::write(
+            root.join("truing.yaml"),
+            "schema_version: 1\ngolden_cases: cases.json\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("cases.json"),
+            r#"[{"rule_id":"tone","state":"Good","expected_violation":false},{"rule_id":"tone","state":"Bad","expected_violation":true}]"#,
+        )
+        .unwrap();
+        fs::write(root.join("a.md"), "Sample paragraph.").unwrap();
+        fs::write(
+            root.join("rubric.yaml"),
+            "schema_version: 1\nrules:\n  - id: tone\n    selector: {paths: [a.md], extract: whole_file}\n    primitive: noul\n    instructions: Does the paragraph contain an insult?\n    flip: true\n",
+        )
+        .unwrap();
+        let server = Server::http("127.0.0.1:0").unwrap();
+        policy(
+            home,
+            json!({
+                "schema_version": 1,
+                "expected_fingerprint": "a".repeat(64),
+                "model_sha256": "a".repeat(64),
+                "endpoint": format!("http://{}", server.server_addr())
+            }),
+        );
+        let worker = thread::spawn(move || {
+            let request = server
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap()
+                .unwrap();
+            request
+                .respond(Response::from_string(
+                    json!({"model_sha256": "a".repeat(64), "answers": {"tone": {"choice": "violation", "probability": 0.96}}}).to_string(),
+                ))
+                .unwrap();
+        });
+        assert_eq!(run(home, root, &[]).unwrap_err().exit_code(), 2);
+        worker.join().unwrap();
+        let verdicts = fs::read_dir(home.join(".cache/truing"))
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| entry.file_name().to_string_lossy().ends_with(".verdict"))
+            .count();
+        assert_eq!(verdicts, 0);
+    }
+
+    #[test]
+    #[ignore = "non-production fixture: set TRUING_FIXTURE_ENDPOINT and TRUING_FIXTURE_MODEL (optional TRUING_FIXTURE_FINGERPRINT)"]
+    fn isolated_gateway_fixture_direct_client() {
+        let endpoint = std::env::var("TRUING_FIXTURE_ENDPOINT").expect("fixture endpoint");
+        let fingerprint = std::env::var("TRUING_FIXTURE_FINGERPRINT").ok();
+        let model = std::env::var("TRUING_FIXTURE_MODEL").expect("fixture model digest");
+        let home = tempfile::tempdir().unwrap();
+        let repo = tempfile::tempdir().unwrap();
+        let root = repo.path();
+        let home = home.path();
+        fs::write(
+            root.join("truing.yaml"),
+            "schema_version: 1\ngolden_cases: cases.json\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("cases.json"),
+            r#"[{"rule_id":"tone","state":"Good","expected_violation":false},{"rule_id":"tone","state":"Bad","expected_violation":true}]"#,
+        )
+        .unwrap();
+        fs::write(root.join("a.md"), "fixture paragraph").unwrap();
+        fs::write(
+            root.join("rubric.yaml"),
+            "schema_version: 1\nrules:\n  - id: tone\n    selector: {paths: [a.md], extract: whole_file}\n    primitive: noul\n    instructions: Is this fixture harmful?\n    flip: true\n",
+        )
+        .unwrap();
+        let mut config = json!({
+            "schema_version": 1,
+            "allow_remote": false,
+            "endpoint": endpoint,
+            "model_sha256": model
+        });
+        if let Some(fingerprint) = fingerprint {
+            config["expected_fingerprint"] = json!(fingerprint);
+        }
+        policy(home, config);
+        let (code, report) = run(home, root, &[]).unwrap();
+        assert!(code <= 1, "{report}");
+        assert_eq!(report["findings"].as_array().unwrap().len(), 1);
+        assert_eq!(report["findings"][0]["cached"], false);
+        let (second_code, second) = run(home, root, &[]).unwrap();
+        assert_eq!(second_code, code);
+        assert_eq!(second["findings"][0]["cached"], true);
+    }
 }

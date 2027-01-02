@@ -44,10 +44,11 @@ pub fn normalize_content(text: &str) -> Cow<'_, str> {
 const KEY_DOMAIN: &[u8] = b"truing-v2";
 
 /// Stable content key. Display path, line, slice order and worktree location
-/// stay outside the key; model/rule identity, revision and normalized content
-/// enter it.
+/// stay outside the key; model/rule identity, revision and the exact submitted
+/// state enter it. Callers normalize exactly once and pass that same normalized
+/// text to both the backend and this function; normalizing again here could
+/// make a double-BOM input share a key with a different submitted text.
 pub fn content_key(profile: &Profile<'_>, rule: &Rule, state: &str) -> Key {
-    let state = normalize_content(state);
     let mut hash = Sha256::new();
     hash.update(KEY_DOMAIN);
     hash.update(profile.model_sha256);
@@ -55,7 +56,7 @@ pub fn content_key(profile: &Profile<'_>, rule: &Rule, state: &str) -> Key {
         profile.revision,
         rule.id.as_str(),
         rule.semantics.as_str(),
-        state.as_ref(),
+        state,
     ] {
         hash.update((part.len() as u64).to_be_bytes());
         hash.update(part.as_bytes());
